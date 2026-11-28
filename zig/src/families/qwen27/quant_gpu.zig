@@ -16,16 +16,8 @@ pub var qk_rows: bool = true;
 pub const Key = quant_source.Key;
 pub const Kind = quant_source.Kind;
 pub const steerKey = quant_source.steerKey;
-
-/// Whether prompt chunks take one dispatch a projection (`Kernels.long_prompt`): Ultras with tensor units only.
-pub fn longPrompt(name: []const u8, tensor_units: bool) bool {
-    return tensor_units and std.mem.endsWith(u8, name, " Ultra");
-}
-
-/// Whether a reg projection's `rows` take its long key: prompt rows past `lane.reg_rows` on a `longPrompt` chip.
-pub fn longKey(long_prompt: bool, prompt: bool, rows: u32) bool {
-    return long_prompt and prompt and rows > lane.reg_rows;
-}
+pub const longPrompt = @import("quant_schedule.zig").longPrompt;
+pub const longKey = @import("quant_schedule.zig").longKey;
 
 pub const Kernels = struct {
     allocator: std.mem.Allocator,
