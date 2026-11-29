@@ -252,7 +252,7 @@ fn readResidual(a: std.mem.Allocator, bytes: []const u8, file: gguf.File, versio
             return refuse(why, "the file's content digest does not match its vectors", .{});
         }
     } else sha = digest(file, true) orelse std.mem.zeroes([32]u8);
-
+    const base = try paired.baseIdentity(file, why);
     const hook = file.str("glp.hook_point") orelse residual_site;
     const derived = file.str("glp.derived_at") orelse hook;
     var file_sha256: [32]u8 = undefined;
@@ -268,8 +268,8 @@ fn readResidual(a: std.mem.Allocator, bytes: []const u8, file: gguf.File, versio
         } else 1.0,
         .hook_point = hook,
         .derived_at = derived,
-        .base_model = file.str("glp.base_model") orelse file.str("general.base_model.0.repo_url") orelse "",
-        .base_revision = file.str("glp.base_revision") orelse "",
+        .base_model = base.model,
+        .base_revision = base.revision,
         .method = file.str("glp.method") orelse "",
         .contrast = file.str("glp.contrast") orelse "",
         .width = width,
