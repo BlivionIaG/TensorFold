@@ -145,6 +145,7 @@ fn digest(file: gguf.File, only_directions: bool) ?[32]u8 {
 pub fn read(a: std.mem.Allocator, bytes: []const u8, why: *Why) Error!Vector {
     if (bytes.len < 8) return refuse(why, "the file is too short to be a control vector", .{});
     const file = try parseContainer(a, bytes, why);
+    try paired.checkDuplicateKeys(a, file, why);
     const version: ?u64 = if (file.find("glp.spec_version") == null) null else file.num("glp.spec_version") orelse
         return refuse(why, "glp.spec_version is not an unsigned integer", .{});
     if (version == paired_version) return paired.read(a, bytes, file, why);
@@ -187,7 +188,7 @@ fn readResidual(a: std.mem.Allocator, bytes: []const u8, file: gguf.File, versio
             break :value 1;
         };
         if (rank != 1) return refuse(why, "glp.rank {d}; this reader implements rank 1", .{rank});
-        const site = file.str("glp.hook_point") orelse return refuse(why, "the file names no glp.hook_point", .{});
+        const site = try paired.text(file, "glp.hook_point", why) orelse return refuse(why, "the file names no glp.hook_point", .{});
         if (std.mem.eql(u8, site, paired_site)) return refuse(why, "the file's hook point is {s}, a DeepSeek paired site that needs glp.spec_version {d}; version 1 applies at {s} or {s}", .{ site, paired_version, residual_site, ffn_site });
         if (!std.mem.eql(u8, site, residual_site) and !std.mem.eql(u8, site, ffn_site)) return refuse(why, "the file's hook point is {s}; this reader applies at {s} or {s}", .{ site, residual_site, ffn_site });
     }
@@ -216,7 +217,7 @@ fn readResidual(a: std.mem.Allocator, bytes: []const u8, file: gguf.File, versio
         if (l.id == layers.items[i - 1].id) return refuse(why, "the file holds two directions for layer {d}", .{l.id});
     }
 
-    if (file.str("glp.layer_ids_zero_based")) |list| {
+    if (try paired.text(file, "glp.layer_ids_zero_based", why)) |list| {
         var it = std.mem.splitScalar(u8, list, ',');
         var i: usize = 0;
         while (it.next()) |part| {
@@ -234,11 +235,8 @@ fn readResidual(a: std.mem.Allocator, bytes: []const u8, file: gguf.File, versio
     }
 
     var sha: [32]u8 = undefined;
-    if (file.find("glp.content_sha256")) |v| switch (v) {
-        .string => {},
-        else => return refuse(why, "glp.content_sha256 is not text", .{}),
-    };
-    if (file.str("glp.content_sha256")) |claimed| {
+    const claimed_sha = try paired.text(file, "glp.content_sha256", why);
+    if (claimed_sha) |claimed| {
         const all = digest(file, false) orelse return refuse(why, "the file's tensors point past its end", .{});
         const dirs = digest(file, true) orelse return refuse(why, "the file's tensors point past its end", .{});
         // The file may claim the digest over every tensor or over the directions alone; the match decides.
@@ -252,15 +250,15 @@ fn readResidual(a: std.mem.Allocator, bytes: []const u8, file: gguf.File, versio
             return refuse(why, "the file's content digest does not match its vectors", .{});
         }
     } else sha = digest(file, true) orelse std.mem.zeroes([32]u8);
-    const base = try paired.baseIdentity(file, why);
-    const hook = file.str("glp.hook_point") orelse residual_site;
-    const derived = file.str("glp.derived_at") orelse hook;
+    const base = try paired.baseOf(a, file, why);
+    const hook = try paired.text(file, "glp.hook_point", why) orelse residual_site;
+    const derived = try paired.text(file, "glp.derived_at", why) orelse hook;
     var file_sha256: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &file_sha256, .{});
     return .{
         .file_sha256 = file_sha256,
         .spec_version = residual_version,
-        .digest_claimed = file.str("glp.content_sha256") != null,
+        .digest_claimed = claimed_sha != null,
         .alpha = if (file.find("glp.alpha_default")) |v| switch (v) {
             .f32v => |x| x,
             .f64v => |x| @floatCast(x),
@@ -268,7 +266,7 @@ fn readResidual(a: std.mem.Allocator, bytes: []const u8, file: gguf.File, versio
         } else 1.0,
         .hook_point = hook,
         .derived_at = derived,
-        .base_model = base.model,
+        .base_model = base.repo,
         .base_revision = base.revision,
         .method = file.str("glp.method") orelse "",
         .contrast = file.str("glp.contrast") orelse "",
