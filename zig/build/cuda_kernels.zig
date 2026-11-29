@@ -161,6 +161,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "hy4_engram_fp8", .src = "hy4_flash/engram_fp8", .flags = &.{ "-O3", "--fmad=false" } },
     .{ .name = "affine_experts", .flags = &.{ "-O3", "--fmad=false" } },
     .{ .name = "hy4_index_recall", .src = "hy4_flash/index_recall", .flags = &.{ "-O3", "--fmad=false" } },
+    .{ .name = "hy4_index_paged", .src = "hy4_flash/index_paged", .flags = glue, .arch_specific = true },
     .{ .name = "hy4_attention_sink", .src = "hy4_flash/attention_sink", .flags = &.{ "-O3", "--fmad=false" } },
     .{ .name = "hy4_mla_project", .src = "hy4_flash/mla_project", .flags = &.{ "-O3", "--fmad=false" } },
     .{ .name = "hy4_mla_attention", .src = "hy4_flash/mla_attention", .flags = &.{ "-O3", "--fmad=false" } },
@@ -173,6 +174,9 @@ pub const kernels = [_]Kernel{
     .{ .name = "hy4_dfly2_glue", .src = "hy4_flash/dfly2_glue", .flags = glue },
     .{ .name = "ernie5_5_index", .src = "ernie5_5/index", .flags = &.{"-O3"} }, // ours: ERNIE 5.5's DSA key lists
     .{ .name = "ernie5_5_mhc", .src = "ernie5_5/mhc", .flags = &.{"-O3"} }, // ours: ERNIE 5.5's mHC pre side
+    .{ .name = "hy4_mla_paged", .src = "hy4_flash/mla_paged", .flags = glue },
+    .{ .name = "hy4_mla_attn_paged", .src = "hy4_flash/mla_attn_paged", .flags = glue },
+    .{ .name = "hy4_mla_c2", .src = "hy4_flash/mla_c2", .flags = glue },
     .{ .name = "minimax_m3", .flags = glue }, // ours: MiniMax-M3.1-Flash's glue (norms, RoPE prep, routing, DSpark, tower RoPE)
     .{ .name = "minimax_m3_attn", .flags = glue }, // ours: MiniMax-M3.1-Flash's indexer and block-sparse attention
     .{ .name = "idol", .flags = glue }, // ours: Idol's denoiser glue and its fp16 head-64 attention
@@ -201,6 +205,8 @@ pub const kernels = [_]Kernel{
     .{ .name = "tfq3_moe", .flags = &.{ "-O3", "--use_fast_math" }, .min_sm = 80 },
     // TFQ4 dense 2/2.25-bit 8D E8P and hybrid 2/2.25/3/4/5-bit TFPW MoE kernels.
     .{ .name = "tfq4", .flags = &.{ "-O3", "--use_fast_math" }, .min_sm = 80 },
+    // TFQ5 1.5..5.0 bpw Weyl-Golden-Angle Gaussian Trellis Split-K decode and FP16/FP8 MMA prefill kernels.
+    .{ .name = "tfq5", .flags = &.{ "-O3", "--use_fast_math" }, .min_sm = 80 },
     .{ .name = "glm_vision", .flags = &.{"-O3"} }, // ours: GLM's image tower steps around cuBLASLt (norms, rotary, softmax, merger)
     .{ .name = "glm_mm", .flags = &.{"-O3"} }, // ours: GLM's bf16 linears on tensor cores, weights tiled at load, row-stable
     .{ .name = "glm_dflash", .flags = &.{"-O3"} }, // the DFlash2 block drafter

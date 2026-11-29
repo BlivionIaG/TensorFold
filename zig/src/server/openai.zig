@@ -4,6 +4,7 @@ const json = @import("json");
 const errors = @import("errors.zig");
 const fields = @import("fields.zig");
 const chat = @import("chat.zig");
+const roleDelta = @import("chat_delta.zig").role;
 const compact = @import("compact.zig");
 const grammar = @import("grammar.zig");
 const messages = @import("messages.zig");
@@ -154,6 +155,7 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
     if (thinking.effort) |e| try sampling.put(cx.a, "reasoning_effort", .{ .string = e });
     if (thinking.enable) |on| try sampling.put(cx.a, "enable_thinking", .{ .bool = on });
     if (thinking.clear) |c| try sampling.put(cx.a, "clear_thinking", .{ .bool = c });
+    if (body.get("chat_template_kwargs")) |k| if (k.get("hidden_tools")) |h| if (h == .array) try sampling.put(cx.a, "hidden_tools", h);
     input.fields = .{ .object = sampling };
     input.explicit_off = client_thinking and !(thinking.enable orelse true);
     const streamed = if (body.get("stream")) |s| s.truthy() else false;
@@ -206,6 +208,9 @@ pub fn runNamed(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool,
         observed.vt.reply(observed.ctx, cx.status(), wrapError(a, body) catch return);
         return;
     };
+    var usage = @import("slide_usage_stream.zig").Scope.init(srv);
+    defer usage.deinit();
+    if (srv.config.slide_forget and srv.info.pocket_usage) p.input.usage = &usage;
     p.input.id = id;
     if (srv.info.folded_memory) p.input.learns = @import("auth_scope.zig").learnsFrom(gone.conn.key_scopes); // --slide
     // held until the reply is written: POST /v1/requests/{id}/cancel finds the request by each id its client gets
@@ -570,7 +575,3 @@ pub const Run = struct {
         r.warmNext(&reply, calls);
     }
 };
-
-fn roleDelta(a: Allocator) Allocator.Error!Value {
-    return chat.deltaOf(a, "role", "assistant");
-}

@@ -1,6 +1,9 @@
 //! TFQ3's on-disk records, wire constants and shared arithmetic, one copy; each backend keeps its checks and loaders.
 const std = @import("std");
 pub const tfq4 = @import("tfq4_format.zig");
+pub const tfq5 = @import("tfq5_format.zig");
+pub const tfq_tp = @import("tfq_tp.zig");
+pub const row_signs = @import("tfq3_row_signs.zig");
 
 pub const magic_layer: u32 = 0x57504654; // "TFPW": layer_NN.tffpw and mtp_00.tffpw, routed experts
 pub const magic_nonmoe: u32 = 0x4E504654; // "TFPN": nonmoe.tffpw and dense shards
@@ -112,5 +115,11 @@ pub fn matWords(r: u32, c: u32, bits: u32) tfq4.Error!u64 {
 test {
     _ = @import("tfq3_format_test.zig");
     _ = tfq4;
+    _ = tfq5;
+    _ = tfq_tp;
     _ = @import("tfq3_arith_test.zig");
+}
+
+test {
+    _ = @import("tfq3_row_signs_test.zig");
 }

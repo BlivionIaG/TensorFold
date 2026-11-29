@@ -25,8 +25,18 @@ pub fn tests(b: *std.Build, test_step: *std.Build.Step) void {
     const dflash_argmax = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/qwen27_dflash_argmax_host.zig"), .target = b.graph.host, .optimize = .debug, .imports = &.{ .{ .name = "metal", .module = recording_metal }, .{ .name = "core", .module = recording_core } } }) }));
     b.step("test-qwen27-dflash-argmax-host", "DFlash2 matcher keeps main's one-pass argmax without a device").dependOn(&dflash_argmax.step);
     test_step.dependOn(&dflash_argmax.step);
+    const phase_trace = b.createModule(.{ .root_source_file = b.path("zig/src/metal/phase_trace.zig"), .target = b.graph.host });
+    b.step("test-qwen27-phase-trace-host", "Timestamp arithmetic and disabled trace without GPU work").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = phase_trace })).step);
     const metrics = b.createModule(.{ .root_source_file = b.path("zig/src/metal/pass_metrics.zig"), .target = b.graph.host });
     b.step("test-qwen27-pass-metrics-host", "Pass timing and forwarding allocator without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = metrics })).step);
+    const submission = b.createModule(.{ .root_source_file = b.path("zig/src/families/qwen27/submission.zig"), .target = b.graph.host, .imports = &.{.{ .name = "metal", .module = real_metal }} });
+    const submission_step = b.step("test-qwen27-metal4-host", "Check Qwen27 queue selection and record Metal submission without shaders");
+    submission_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = submission })).step);
+    if (b.graph.host.result.os.tag == .macos) {
+        const command = b.createModule(.{ .root_source_file = b.path("zig/src/metal/command.zig"), .target = b.graph.host, .link_libc = true });
+        command.linkSystemLibrary("objc", .{});
+        submission_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = command, .filters = &.{"Metal submission:"} })).step);
+    }
     const mtp_flags = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/src/native/qwen27_mtp_flags.zig"), .target = b.graph.host }) }));
     test_step.dependOn(&mtp_flags.step);
     const mtp_topk = b.createModule(.{ .root_source_file = b.path("zig/src/core/bf16_topk.zig"), .target = b.graph.host });
@@ -159,8 +169,8 @@ pub fn compileHost(b: *std.Build, metal: *std.Build.Module, engine: *std.Build.M
     const living = engine.import_table.get("living") orelse b.createModule(.{ .root_source_file = b.path("zig/src/living/living.zig"), .target = b.graph.host, .link_libc = true });
     const host = b.createModule(.{ .root_source_file = b.path("zig/src/native/qwen27_served.zig"), .target = b.graph.host, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "tensorfold", .module = engine }, .{ .name = "engine_api", .module = api }, .{ .name = "living", .module = living } } });
     b.step("test-qwen27-reply-cache-host", "Served reply keeps retain a reusable history within the cache caps").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host, .filters = &.{ "qwen27 reply cache:", "a reply's end keeps its prompt's born" } })).step);
-    const startup_test = b.addTest(.{ .root_module = host, .filters = &.{"qwen27 startup:"} });
-    const startup_step = b.step("test-qwen27-startup-host", "Startup draft stream counts and suffixes without a GPU");
+    const startup_test = b.addTest(.{ .root_module = host, .filters = &.{ "qwen27 startup:", "qwen27 MTP:" } });
+    const startup_step = b.step("test-qwen27-startup-host", "Startup draft stream counts, suffixes and the MTP head's own block without a GPU");
     const costs = b.createModule(.{ .root_source_file = b.path("zig/src/native/qwen27_costs.zig"), .target = b.graph.host, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "tensorfold", .module = engine } } });
     startup_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = costs, .filters = &.{"qwen27 startup:"} })).step);
     for ([_]?[]const u8{ null, "1" }) |value| {

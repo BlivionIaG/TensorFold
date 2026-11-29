@@ -33,6 +33,7 @@ pub const CallGate = @import("engine_request_controls.zig").CallGate;
 pub const Structure = @import("engine_request_controls.zig").Structure;
 
 pub const grammar = lanes.grammar;
+pub const pocket_usage = lanes.pocket_usage;
 pub const Request = @import("engine_request.zig").Request;
 pub const Stop = @import("engine_request.zig").Stop;
 
@@ -91,10 +92,7 @@ pub const Event = union(enum) {
 };
 
 /// Where a request's events go. Called on the engine's thread: it must return at once and not re-enter the engine.
-pub const Sink = struct {
-    ctx: *anyopaque,
-    event: *const fn (ctx: *anyopaque, id: Id, event: *const Event) void,
-};
+pub const Sink = struct { ctx: *anyopaque, event: *const fn (ctx: *anyopaque, id: Id, event: *const Event) void };
 
 pub const Benchmark = @import("benchmark_info.zig").Snapshot;
 /// A reranker's label tokens: a prompt's relevance score is sigmoid(yes - no) of their last-row logits.
@@ -149,6 +147,8 @@ pub const Info = struct {
     thinking_applicable: bool = false, // server-set from the tokenizer (Server.init): the thinking close marker is one token
     /// The engine stops the reply after the think block at Request.answer_max (every lane engine: Info.ofLanes).
     answer_limit: bool = false,
+    /// Accepted-path pocket activity is reported once per completed external request, with no extra forward.
+    pocket_usage: bool = false,
     structures: bool = false,
     /// Requests may ask for ``logprobs`` (the engine's lanes give the target's rows).
     logprobs: bool = false,
@@ -242,21 +242,16 @@ pub const Family = struct {
 /// The math an NVFP4 checkpoint runs: its own (FP4 rows into NVFP4 layers, FP8 into FP8 ones), or bf16 rows throughout.
 pub const Precision = enum { checkpoint, full };
 
+/// Where a supported CUDA family's input embedding rows live while serving.
+pub const EmbeddingResidency = enum { auto, device, host };
+
 /// Which of --tp and --rank the command line named (a CUDA family's rank aliases fill the rest).
 pub const Given = struct { tp: bool = false, rank: bool = false };
 
 /// What a server asks of the engine it opens: the checkpoint, and the serve flags an engine reads.
 pub const Open = struct {
     pub const slideRefusal = @import("engine_slide.zig").refusal;
-    pub fn fsrRefusal(o: Open, backend: []const u8) ?[]const u8 {
-        if (o.ssd_experts_gib == null and !o.ple_on_ssd and o.fsr_trace == null) return null;
-        if (!std.mem.eql(u8, backend, "metal") or !std.mem.eql(u8, o.model_type, "qwen4_exp"))
-            return "--ssd-experts, --ple-on-ssd and --fsr-route-trace require Flash Next (qwen4_exp) on Metal";
-        if (o.speed_up != null) return "FSR SSD residency requires one Metal device; --speed-up is unsupported";
-        if (o.ssd_experts_gib) |g| if (!std.math.isFinite(g) or g <= 0 or g >= 0x1p33)
-            return "--ssd-experts requires a positive finite GiB budget below 2^33";
-        return null;
-    }
+    pub const fsrRefusal = @import("engine_fsr.zig").refusal;
     dir: []const u8,
     model_type: []const u8,
     context: ?i64 = null,
@@ -299,6 +294,7 @@ pub const Open = struct {
     spill: prompt_cache.rows.Spill = .off,
     /// --slide: Sliding Weights learns into the served weights, live (off: learn requests are refused).
     slide: bool = false,
+    slide_forget: bool = false,
     /// --recall: the server attaches Recall's record once the engine loads; an engine that reads none refuses first.
     recall: bool = false,
     kv8: bool = false, // --kv-cache fp8: e4m3 attention caches, an fp32 scale a row (families whose Options take kv8)
@@ -308,6 +304,8 @@ pub const Open = struct {
     segments: ?u32 = null,
     /// --precision (CUDA): an NVFP4 checkpoint's math, NVIDIA's own or full precision; null: the family's default.
     precision: ?Precision = null,
+    /// --embedding-residency: where supported CUDA families keep input embedding rows.
+    embedding_residency: ?EmbeddingResidency = null,
     /// --mtp-drafts and --mtp-confidence; null: the engine's defaults.
     mtp_drafts: ?u32 = null,
     mtp_confidence: ?f64 = null,

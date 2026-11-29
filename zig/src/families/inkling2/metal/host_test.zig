@@ -8,6 +8,7 @@ test {
     _ = @import("loop_test.zig");
     _ = @import("runtime_test.zig");
     _ = @import("runtime_kernels_test.zig");
+    _ = @import("small_ops_test.zig");
     _ = @import("steer_test.zig");
     _ = @import("dspark_kernels_test.zig");
     _ = @import("draft_head_q4.zig");
@@ -23,6 +24,7 @@ test {
     _ = @import("dflash2_weights.zig");
     _ = @import("dflash2_kernels.zig");
     _ = @import("dflash2_state.zig");
+    _ = @import("dflash2_probs.zig");
     _ = @import("drafter_snap.zig");
     _ = @import("dflash2.zig");
     _ = @import("dflash2_snap_test.zig");

@@ -30,6 +30,7 @@ pub const cuda_after = @import("registry_media.zig").cuda ++
     @import("qwen3_asr_cuda_records.zig").cuda ++
     @import("zonos3_cuda_records.zig").cuda ++
     @import("hy4_engram_fp8_records.zig").cuda ++
+    @import("hy4_index_paged_records.zig").cuda ++
     @import("exl3_dense_records.zig").cuda ++
     @import("exl3_finish_records.zig").cuda ++
     @import("lfm2_moe_cuda_records.zig").cuda ++
@@ -37,7 +38,8 @@ pub const cuda_after = @import("registry_media.zig").cuda ++
     @import("dense_attention_records.zig").cuda ++
     @import("dots_mocr_cuda_records.zig").cuda ++
     @import("hy4_ihc_hc_records.zig").cuda ++
-    @import("hy4_route_rows_records.zig").cuda;
+    @import("hy4_route_rows_records.zig").cuda ++
+    @import("hy4_mla_paged_records.zig").cuda;
 pub const nvcc_132_after = @import("registry_learning.zig").cuda_132 ++
     @import("paging_pending.zig").cuda_132 ++
     @import("lfm2_moe_cuda_records.zig").cuda_132 ++
@@ -62,6 +64,7 @@ pub const nvcc_133_after = @import("flashnext_tile_records.zig").cuda_133 ++
     @import("int4_records.zig").cuda_133;
 pub const cuda_sets_after = [_]registry.CudaSet{.{ .release = .{ .major = 13, .minor = 4 }, .usage = &@import("mhc_cuda_records.zig").cuda_134 }};
 pub const cuda_pending = @import("mhc_cuda_records.zig").cuda ++ @import("qwen_whole_records.zig").records ++
+    @import("qwen_prompt_split_records.zig").records ++
     @import("flashnext_tile_records.zig").pending ++
     @import("int4_records.zig").records ++
     @import("exl3_prompt_pending.zig").records ++
@@ -138,12 +141,13 @@ pub const all_metal = @import("penalties_records.zig").records ++
     @import("inkling2_vision_metal_records.zig").records ++
     @import("inkling2_dflash2_metal_records.zig").records ++
     @import("inkling2_sample_metal_records.zig").records ++
+    @import("inkling2_small_metal_records.zig").records ++
     @import("flint_records.zig").records ++
     @import("hy4_records.zig").metal ++
     @import("uocr_records.zig").records ++
     @import("bolt_records.zig").records ++
-    @import("ricursive_records.zig").records ++
-    @import("steer_records.zig").metal;
+    @import("steer_records.zig").metal ++
+    @import("ricursive_records.zig").records;
 pub const landed_cuda = registry.cuda ++ @import("muse_cuda_records.zig").cuda ++
     @import("dory_cuda_records.zig").cuda ++
     registry.gradient_pending ++
@@ -199,10 +203,13 @@ test {
     _ = @import("h3_image_cuda_records.zig");
     _ = @import("inkling2_vision_metal_records.zig");
     _ = @import("inkling2_dflash2_metal_records.zig");
+    _ = @import("inkling2_small_metal_records.zig");
     _ = @import("zonos3_cuda_records.zig");
     _ = @import("hy4_ihc_hc_records.zig");
     _ = @import("qmmf_many_records.zig");
     _ = @import("hy4_route_rows_records.zig");
     _ = @import("glp_cuda_records.zig"); // its own test: unmeasured additive GLP launches refuse qualification
     _ = @import("hy4_engram_fp8_records.zig");
+    _ = @import("hy4_mla_paged_records.zig");
+    _ = @import("hy4_index_paged_records.zig");
 }

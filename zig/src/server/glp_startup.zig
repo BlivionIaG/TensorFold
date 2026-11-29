@@ -8,6 +8,9 @@ const log = @import("log.zig");
 const cfg = @import("checkpoint_config");
 const cli = @import("cli.zig");
 
+/// Whether this build can apply a control vector.
+pub const steers = cli.steers();
+
 /// The flags the control vector adds to the server's own; a build that cannot apply one does not list them.
 pub const flags = [_]cli.Flag{
     .{ .name = "--glp", .path = true, .native = true, .advertised = cli.steers() },
@@ -271,7 +274,7 @@ pub fn report(a: std.mem.Allocator, v: Vec) void {
     const vector = v.vector orelse return;
     const sha = std.fmt.bytesToHex(vector.sha256, .lower);
     const file_sha = std.fmt.bytesToHex(vector.file_sha256, .lower);
-    const digest = fmt(a, "{s} ({s})", .{ sha[0..12], if (vector.digest_claimed) "verified" else "the file claims none" });
+    const digest = fmt(a, "{s} ({s})", .{ sha[0..12], if (vector.claims_digest) "verified" else "the file claims none" });
     if (vector.isPaired()) {
         const alpha = alphaOf(v);
         const verdict = if (alpha == 0) "glp loaded but inactive: alpha 0 bypasses every edit and replies are unsteered" else "glp on: replies are steered";

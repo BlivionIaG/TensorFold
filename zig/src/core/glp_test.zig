@@ -579,7 +579,7 @@ test "metadata arrays nest four levels and the fifth is refused" {
             _ = try gguf.parse(arena.allocator(), body.items, &problem);
         } else {
             try std.testing.expectError(error.BadGguf, gguf.parse(arena.allocator(), body.items, &problem));
-            try std.testing.expectEqualStrings("the container's metadata arrays nest deeper than 4", problem.text());
+            try std.testing.expectEqualStrings("the container's metadata nests arrays deeper than 4", problem.text());
         }
     }
 }

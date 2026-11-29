@@ -61,7 +61,7 @@ pub const Vector = struct {
     /// glp.spec_version as the file declares it: 1 is a residual vector (Qwen), 3 the DeepSeek paired fold's.
     spec_version: u32 = 1,
     /// Whether the file claims a content digest, which the reader then checked against the vectors.
-    digest_claimed: bool = false,
+    claims_digest: bool = false,
     validation: ?[]const u8 = null, // glp.validation: the suites the shipped strength passed
 
     /// The direction for layer `id`, or null when the vector does not steer it; the layers ascend by id as read.
@@ -258,7 +258,7 @@ fn readResidual(a: std.mem.Allocator, bytes: []const u8, file: gguf.File, versio
     return .{
         .file_sha256 = file_sha256,
         .spec_version = residual_version,
-        .digest_claimed = claimed_sha != null,
+        .claims_digest = claimed_sha != null,
         .alpha = if (file.find("glp.alpha_default")) |v| switch (v) {
             .f32v => |x| x,
             .f64v => |x| @floatCast(x),
@@ -595,4 +595,5 @@ test {
     _ = @import("glp_paired_test.zig");
     _ = @import("glp_paired_api_test.zig");
     _ = @import("glp_checkpoint.zig");
+    _ = @import("glp_container_test.zig");
 }

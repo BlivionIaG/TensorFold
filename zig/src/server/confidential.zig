@@ -48,6 +48,7 @@ pub fn kept(args: cli.Args) ?[]const u8 {
         .{ "--vision-urls", args.vision_urls }, // a request's URL, path and query fetched over the network
         .{ "--vision-pdf", args.vision_pdf }, // a request's PDF parsed in a child process, which no deny-attach covers
         .{ "--manage-voices", args.voice.manage }, // a request's reference audio and transcript kept in the catalog
+        .{ "--vision", args.vision }, // image, video and PDF input: their codecs are found outside the engine's folder
     };
     for (checks) |c| if (c[1]) return c[0];
     return null;
@@ -126,7 +127,22 @@ pub const native_ops = struct {
     fn lockMemory() !void {
         try std.process.lockMemoryAll(.{ .current = true, .future = true });
     }
+
+    /// macOS `vm.swapusage`, read with sysctlbyname; any failure or short read is unreadable.
+    pub fn swapUsage() !SwapUsage {
+        var usage: SwapUsage = undefined;
+        var len: usize = @sizeOf(SwapUsage);
+        if (std.c.sysctlbyname("vm.swapusage", &usage, &len, null, 0) != 0 or len != @sizeOf(SwapUsage)) return error.SwapUnreadable;
+        return usage;
+    }
 };
+
+/// `struct xsw_usage` from <sys/sysctl.h>: three u_int64_t, a u_int32_t page size and a 32-bit boolean_t.
+pub const SwapUsage = extern struct { total: u64, avail: u64, used: u64, pagesize: u32, encrypted: c_int };
+
+comptime {
+    std.debug.assert(@sizeOf(SwapUsage) == 32);
+}
 
 /// PT_DENY_ATTACH from <sys/ptrace.h>: a later ptrace attach fails, as does one already attached.
 const deny_attach: c_int = 31;
@@ -146,10 +162,16 @@ fn hardenWith(comptime ops: type) !void {
         ops.coreLimit() catch return error.NoCoreLimit;
         if (comptime builtin.os.tag.isDarwin()) try ops.denyAttach();
     }
+    // macOS has no mlockall: the system's encrypted swap, keyed at boot and never on disk, keeps swapped pages unread
+    if (comptime builtin.os.tag.isDarwin()) {
+        const usage = ops.swapUsage() catch return error.SwapUnencrypted;
+        if (usage.encrypted == 0) return error.SwapUnencrypted;
+        return;
+    }
     try ops.lockMemory();
 }
 
-/// No core dumps, no ordinary debugger and no swapped mappings; every failure refuses confidential startup.
+/// No core dumps, no ordinary debugger, no swap readable at rest; every failure refuses confidential startup.
 pub fn harden() !void {
     return hardenWith(native_ops);
 }
@@ -165,6 +187,7 @@ fn hardenRefusal(err: anyerror) []const u8 {
         error.LockedMemoryLimitExceeded => "--confidential could not lock process memory against swap: raise RLIMIT_MEMLOCK (ulimit -l) before restart",
         error.PermissionDenied, error.SystemResources => "--confidential could not lock process memory against swap; check RLIMIT_MEMLOCK and system permissions",
         error.UnsupportedOperation => "--confidential cannot lock process memory against swap on this platform",
+        error.SwapUnencrypted => "--confidential needs encrypted swap on macOS; vm.swapusage reports it off or unreadable",
         else => "--confidential could not complete process hardening",
     };
 }
@@ -178,10 +201,11 @@ pub fn enforceWith(a: Allocator, args: cli.Args, env: ?*const std.process.Enviro
     return null;
 }
 
-/// Pre-main loader injection cannot be undone; refusal, hardening and output confinement follow.
+/// Pre-main loader injection cannot be undone; refusal, hardening, loader and output confinement follow.
 pub fn enforce(a: Allocator, args: cli.Args, env: ?*const std.process.Environ.Map) !?[]const u8 {
     if (!args.confidential) return null;
     if (try enforceWith(a, args, env, native_ops)) |why| return why;
+    @import("sys").load_policy.confine();
     @import("confidential_output.zig").confine();
     return null;
 }
