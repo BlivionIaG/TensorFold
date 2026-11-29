@@ -54,6 +54,9 @@ pub const Device = struct {
     pub fn generation(_: Device) u32 {
         return 14;
     }
+    pub fn name(_: Device) [*:0]const u8 {
+        return ""; // no chip the cutover table lists
+    }
 };
 pub const CompileOptions = struct {
     pub fn mlx() @This() {
@@ -149,6 +152,12 @@ pub const ComputeEncoder = struct {
     }
     pub fn dispatchIndirect(_: ComputeEncoder, _: Buffer, _: usize, _: Size) void {}
     pub fn barrier(_: ComputeEncoder) void {}
+    pub fn updateFence(_: ComputeEncoder, _: objc.Id) void {
+        fsr_fence_updates += 1;
+    }
+    pub fn waitForFence(_: ComputeEncoder, _: objc.Id) void {
+        fsr_fence_waits += 1;
+    }
     pub fn end(_: ComputeEncoder) void {}
 };
 pub const Queue = struct {

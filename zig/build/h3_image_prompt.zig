@@ -14,6 +14,14 @@ pub fn tests(b: *std.Build, target: std.Build.ResolvedTarget, test_step: *std.Bu
     metal.linkFramework("Foundation", .{});
     metal.linkFramework("IOSurface", .{});
     metal.linkSystemLibrary("objc", .{});
+    const weights = b.addTest(.{ .root_module = tool(b, target, .Debug, metal) });
+    const weights_step = b.step("test-h3-image-prompt-weights", "The prompt path's weights opened from a fixture, only the accepted tensors read ahead, prefetch on and off");
+    for ([_][]const u8{ "16", "0" }) |count| {
+        const r = b.addRunArtifact(weights);
+        r.setEnvironmentVariable("TF_LOAD_PREFETCH", count);
+        weights_step.dependOn(&r.step);
+    }
+    test_step.dependOn(weights_step);
     const exe = b.addExecutable(.{ .name = "tf-h3-image-prompt-host-compile", .root_module = tool(b, target, .Debug, metal) });
     b.step("compile-h3-image-prompt", "Compile tf-h3-image-prompt without compiling or executing shaders").dependOn(&exe.step);
 }
@@ -26,12 +34,15 @@ pub fn install(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
 
 fn tool(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, metal: *std.Build.Module) *std.Build.Module {
     const core = b.createModule(.{ .root_source_file = b.path("zig/src/core/root.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    const edit_options = b.createModule(.{ .root_source_file = b.path("zig/src/families/h3/edit_options.zig"), .target = target, .optimize = optimize });
     const kernels = b.createModule(.{ .root_source_file = b.path("zig/kernels/metal/h3/prompt_kernels.zig") });
     const prompt = b.createModule(.{ .root_source_file = b.path("zig/src/families/h3/prompt.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{
         .{ .name = "metal", .module = metal },
         .{ .name = "core", .module = core },
         .{ .name = "h3_prompt_kernels", .module = kernels },
+        .{ .name = "gpu_turn", .module = b.createModule(.{ .root_source_file = b.path("zig/src/server/gpu_turn.zig"), .target = target, .optimize = optimize }) },
     } });
     const tokenizer = b.createModule(.{ .root_source_file = b.path("zig/src/core/tokenizer/tokenizer.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    return b.createModule(.{ .root_source_file = b.path("zig/tests/h3_image_prompt.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "h3_prompt", .module = prompt }, .{ .name = "tokenizer", .module = tokenizer }, .{ .name = "core", .module = core }, .{ .name = "moss_noise", .module = b.createModule(.{ .root_source_file = b.path("zig/src/families/moss_image/noise.zig"), .target = target, .optimize = optimize }) } } });
+    const fixture = b.createModule(.{ .root_source_file = b.path("zig/tests/h3_image_prompt_fixture.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "core", .module = core }} });
+    return b.createModule(.{ .root_source_file = b.path("zig/tests/h3_image_prompt.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "h3_prompt", .module = prompt }, .{ .name = "tokenizer", .module = tokenizer }, .{ .name = "core", .module = core }, .{ .name = "checkpoint_fixture", .module = fixture }, .{ .name = "h3_edit_options", .module = edit_options }, .{ .name = "moss_noise", .module = b.createModule(.{ .root_source_file = b.path("zig/src/families/moss_image/noise.zig"), .target = target, .optimize = optimize }) } } });
 }
