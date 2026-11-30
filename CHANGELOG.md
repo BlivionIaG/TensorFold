@@ -6,6 +6,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 - Metal and CUDA steering: opt-in GLP additive steering for Inkling 2 Mini on Metal at `ffn_out_pre_residual` (`--glp FILE`, `--glp-alpha`, including `--glp-alpha 0` loaded-zero bypass) and standalone DeepSeek-V4.1 paired GLPv3 reader and CUDA contract support (#5330).
 
+- Kolibri-1: Metal against CUDA on the seeded checkpoints, every token and ordered route equal on the decisive cases (#5653). Thanks to @jschmied.
+
 - DeepSeek-V4.1: three ranks' 24-head prefill shares run the padded 32-head core, checked under the kernel contract; serving still refuses three ranks (#5461, refs #2270). Thanks to @Defilan.
 
 - Tools: `tools/bulk_openai.py` runs a JSONL file of requests against an OpenAI-style endpoint with bounded concurrency and safe resume, and `tools/bench_trace.py` replays seeded arrival schedules and judges TTFT, TPOT and end-to-end SLOs together (see docs/bulk-and-trace.md).
