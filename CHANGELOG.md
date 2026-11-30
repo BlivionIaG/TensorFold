@@ -6,6 +6,14 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 - Metal and CUDA steering: opt-in GLP additive steering for Inkling 2 Mini on Metal at `ffn_out_pre_residual` (`--glp FILE`, `--glp-alpha`, including `--glp-alpha 0` loaded-zero bypass) and standalone DeepSeek-V4.1 paired GLPv3 reader and CUDA contract support (#5330).
 
+- DeepSeek-V4.1: three ranks' 24-head prefill shares run the padded 32-head core, checked under the kernel contract; serving still refuses three ranks (#5461, refs #2270). Thanks to @Defilan.
+
+- Tools: `tools/bulk_openai.py` runs a JSONL file of requests against an OpenAI-style endpoint with bounded concurrency and safe resume, and `tools/bench_trace.py` replays seeded arrival schedules and judges TTFT, TPOT and end-to-end SLOs together (see docs/bulk-and-trace.md).
+
+- Prompt cache: groundwork for an opt-in per-page disk tier (checked page-tier files, one root lock shared by writer and startup, crash-left temporary cleanup); nothing served uses it yet (part 1 of #5688).
+
+- Inkling 2 Mini on Metal: `TF_INKLING2_BATCH_RESET=1` (opt-in) batches prompt-reset row copies and cached-attention reset launches, about 2.5% less prompt time on an M5 Ultra with identical output text; default off.
+
 - Cortheon: Spanish research requests (including accented capitals) route to research, and small-context servers get a research budget sized to their window; the full-context planner text is unchanged (#5325).
 
 - XPU: the FlashNext standalone runner builds again as well: it also gets its `device_id` import (#5685, thanks @supernovae).
