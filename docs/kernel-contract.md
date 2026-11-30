@@ -575,6 +575,57 @@ call's rows less one, a call with no streams (only one stream takes the prompt k
 fewer than rows x heads x stride partials. It does not refuse a global position past the ring, since the contract's
 4,096-slot ring over 1M keys wraps on purpose: the engine glue keeps a global layer's positions inside its ring.
 
+HIP also checks Inkling 2's loop kernels (`inkling2/loop.hip`, `contract_inkling2_loop*.zig`, records in
+`hip_records_inkling2_loop.zig`; `tf-hip-kernel-contract image inkling2_loop`), in their own group built with the strict
+flags. They are built at two compile-time hidden widths: Inkling 2 Mini's 2,304, whose symbols carry no suffix, and
+tiny-inkling2-mini's 256, whose symbols end in `_w256`; `hip_loop.zig` launches the set of the geometry's width. Its
+`geometry` reads that geometry from the parsed config: hidden_size picks the set, the core layer count is
+core_end - core_start and eps is rms_norm_eps. It refuses by name every other hidden width (`UnsupportedLoopHidden`,
+whose message names the width and the two built), a gate rank other than the kernels' fixed 64
+(`UnsupportedLoopGateRank`) and a config without a loop (`Inkling2LoopRequired`). Each width's kernels are their own
+registrations with their own controls, and every row below is that width wide. Their math is Zig 0.17's f32 tanh and
+exp, ported operation for operation in `inkling2/zmath.hpp`, and 1 / sqrt as a correctly rounded square root, then a
+division (not rsqrt). `tf_ink2_loop_math` holds the three to Zig's bits at every branch edge of the ported functions,
+all 65,536 bf16 patterns and 262,144 random f32. A control runs the device's own tanhf, expf and rsqrtf instead and goes
+red at `shapes`.
+
+The loop kernels' sums follow named HIP baselines, which the host model in `contract_inkling2_loop_ref*.zig` restates on
+its own. In a W32 sum, element e goes to lane (e / 8) % 32 of one wave, each lane's chain runs ascending from +0 through
+`fmaf`, and the 32 partials then join by an xor butterfly at offsets 1, 2, 4, 8 and 16 (depth n / 32 + 5). HIP-RMS-W32
+is rho: the W32 sum of `fmaf(x, x)`, mean = s / hidden, inv = 1 / sqrt(mean + eps), then x * inv. HIP-RETRIEVE-W32 is
+the message logits: the W32 sum of q * b, times binary32(1 / sqrt(hidden)), Mini's 1/48 and the tiny checkpoint's 1/16.
+`tf_ink2_loop_messages` computes the cross-pass message for each row, core layer and role (q, k, v, mlp) from the bf16
+banks (the previous pass's last finished block and partial: Mini's B_12 and P_18, the tiny checkpoint's B_6 and P_12)
+and the f32 queries, into f32 [message][rows][hidden], as CUDA lays them out: rho of both banks, the two logits, a
+softmax through the ported exp, and each output's two shares summed from +0, so it is +0 where both shares
+are -0 (CUDA and Metal give -0 there). The cells cover 1, 4 and 8 rows at one and all core layers (Mini's 12, the tiny
+checkpoint's 6), and prompt calls up to 2,048 rows. Two order cells ride in them. A dot cell: in every call the last
+layer's q is +1, +2^24, +1, -2^24 at elements 0, 8, 16 and 24 (lanes 0 to 3) and 0 elsewhere, and from two rows on the
+last row's banks are +-1,024, so b is exactly +-1 and the logit sum is 1 under W32, 0 as one serial chain and 2 with the
+butterfly reversed. A rho cell: from three rows on, the row before it has bank 0 = 2^12 and then ones, whose squares
+sum to 2^24 + 31 x hidden / 32 under W32 (2^24 + 2,232 for Mini, 2^24 + 248 at 256) and to 2^24 in one serial chain,
+which moves every f32 output. Five controls go red at `shapes`: messages with rsqrt, with the second share fused,
+without the +0 start, with rho's squares in one serial chain, and with the butterfly reversed. The bf16 banks' squares
+are exact in fp32, so an unfused square cannot differ there; that control belongs to the gates. The launches refuse no
+rows or more than 2,048, no core layers or more than the geometry has, and tensors not 16-byte aligned.
+
+`tf_ink2_loop_gate_down` and `tf_ink2_loop_gate_up` compute the message gate for one to three gates a launch (q, k and v
+together). Down: rho of the f32 h and m under HIP-RMS-W32, the joined norm rounded to bf16 (h's half first), and each
+zeta under HIP-ZETA-W32, the W32 sum of the 2 x hidden bf16 products through `fmaf`, rounded to bf16; a wave runs one
+rank. Up, HIP-GATE-UP-R64: each forget and gain chain is 64 unfused terms in rank order, through Zig's f32 tanh, then
+(1 - F) * h + G * m as four fp32 steps. A gate may write over its own h, as the engine's gates do; the contract's second
+and third gates do. The cells cover 1, 4 and 8 rows for one and three gates, an up block's row edges, and prompt calls
+of 16, 64 and 2,048 rows. Gate 0 carries the order cells in its weights and, from two rows on, its last row. Ranks 0-3
+hold 2^-24, 1, 2^-24, -1 at m's elements 0, 8, 16 and 24, whose joined values are 1, so zeta is 2^-24 under W32, 0 as
+one serial chain and 2^-23 with the butterfly reversed. Ranks 4 and 5 read one joined element each, and columns 0-2 read
+ranks 0, 4 and 5 alone. The cell row's h is 2^12 and then ones, with a readout placed so that its bf16 joined value, and
+its column's output, differ between the W32 and the serial inverse (the row's squares sum to 2^24 + 31 x hidden / 32 or
+to 2^24). Its m is near 1 with a readout placed so that its joined value differs between fmaf and rounded squares. Gate
+4's h and m of +-1 (+-3 at width 256, so that bf16 sums still lose them) with three +-256 sum their squares exactly in
+fp32 and overflow fp16. Five controls go red at `shapes`: gates with the device's tanhf, with the last two steps fused,
+with rho's squares in one serial chain, with the butterfly reversed, and with each square rounded before its add. The
+launches refuse no rows or more than 2,048, no or more than three gates, and tensors not 16-byte aligned.
+
 On gfx12, HIP also checks the WMMA dense tile (`dense_wmma12_gemm`, both block geometries, fp32 and BF16 out). The
 small block meets its depth-k bound. The big block (64-deep K steps over swizzled LDS rows) replaces the 32-deep block
 it was before #2245's second lever, byte for byte: gate 3 runs a frozen copy of that block (`tf_ref_wmma12_k32`, in the
@@ -758,6 +809,14 @@ once in the vendor's order with nothing fused. Each output must be the host's re
 TP=2 rank's half; gate 4 runs whole logits with whole ranges and power-of-two weights, where every step is exact
 (`ernie5_5-head`; two controls: each term's multiply and add fused into an fma, and the last term's square dropped).
 
+CUDA also checks ERNIE 5.5's DSA indexer keys (`ernie5_5/index.cu`, `tf_ernie55_index_key`): k's LayerNorm with k_norm's
+weight and bias (eps 1e-6; the mean, then the squares about it, in fp32), then vLLM's NeoX RoPE on the first 64 dims
+(pairs i and i + 32 turned at the fp32 angle inv[i] times the position, inv from the config's `rope_theta`, sincosf),
+rounded to bf16 once. Each key must be within the float64 bound of the host's (`ernie5_5/key.zig`), from prompt chunks
+and a decode row at the first position to decode rows past sincosf's fast range and at the 1M context's end; gate 4 runs
+rows of 254 to 260 in steps of 2, where fp32 sums are exact and fp16 and bf16 sums lose the steps (`ernie5_5-index`;
+three controls: GPT-J's pairs (2i, 2i + 1), the LayerNorm without its bias, and the next position's angle).
+
 CUDA also checks ERNIE 5.5's DSA key lists (`ernie5_5/index.cu`, `tf_ernie55_window_merge`): each row's indexer
 picks (`topk_rows`' out, `picked` of them held to [0, k] and ending at the first -1), then its sliding window's
 min(seq, 128) positions up to seq - 1, then -1, as vLLM-ERNIE's `merge_swa_topk` lays them out for the sparse MLA,
@@ -776,6 +835,76 @@ GLM's float32-weight finish is: the normed rows, post and comb (`ernie5_5/mhc.zi
 by 8 and below 1e-6, where the mix RMS's eps outweighs sqrt(mean); gate 4 runs pre at 1/2 on one stream, where every
 fp32 sum is exact (`ernie5_5-mhc`; two controls: the plain mix RMS 1 / sqrt(mean + eps), and comb's softmax over a
 column).
+
+CUDA also checks ERNIE 5.5's mHC post side (`ernie5_5/mhc.cu`, `tf_ernie55_mhc_post`): a layer's bf16 output x into
+its row's 4 streams, stream o = post[o] x + sum_i comb[i][o] res[i] as vLLM's `mhc_post` forms it, from the product,
+then the input streams in order in fma, rounded to bf16 once. Each stream must be within the float64 bound of the host's
+(`ernie5_5/mhc.zig`); gate 4 runs streams 0 to 2 equal to x under comb -130, 131 and -130 against post 129, and stream
+3's +-1 under 1/2: integer terms that fp32 holds in any order, cancelling to +-1/2, whose fp16 and bf16 roundings do not
+(`ernie5_5-mhc`; two controls: comb read transposed, and the layer output added without post).
+
+CUDA also checks ERNIE 5.5's hc_head (`ernie5_5/mhc.cu`, `tf_ernie55_hc_head`): the last layer's 4 streams into one
+bf16 row as vLLM's `hc_head` forms it, its 4 mixes and the squares summed as the pre side sums them, the plain RMS
+1 / sqrt(mean + eps), pre = sigmoid(m r scale + base) + hc_eps, then sum_s pre_s x_s rounded to bf16 once. Each
+output must be within the float64 bound of the host's (`ernie5_5/mhc.zig`), from the pre side's rows; gate 4 runs pre
+at 1/2 on one stream (`ernie5_5-mhc`; two controls: ERNIE's pre-side mix RMS 1 / (sqrt(mean) + eps), and the mixes
+without hc_head's scale).
+
+CUDA also checks ERNIE 5.5's first-layer mHC pre (`ernie5_5/mhc.cu`, `tf_ernie55_mhc_pre_broadcast`): vLLM-ERNIE's
+broadcast, the embedding row e as each of the 4 streams, its 24 mixes with fn's 4 column blocks summed at load (a
+thread's 16 terms in one fma chain, then the warps' butterflies), the mix RMS over e's own 4096 squares, then the pre
+side's pre, post, comb and normed collapse, and e written into the 4 streams. Each output is held to its float64 bound
+alone (`ernie5_5/mhc.zig`, whose host test holds it to the pre side of e's 4 copies), from the pre side's rows; gate 4
+runs pre at 1/2 on half-integer rows, where every fp32 sum is exact (`ernie5_5-mhc`; two controls: the mix RMS's mean
+over pre's 4 x 4096 values, and e written into stream 0 alone).
+
+CUDA also checks ERNIE 5.5's HCA compressor (`ernie5_5/hca.cu`, `tf_ernie55_hca_compress`): a compressed row from its
+128 tokens' fp32 kv and score, as vLLM's C128 compressor forms it: each channel's softmax over the tokens of score + ape
+(indexed by the token's offset in the block) pooling kv (the max, then e^(s - M) summed and kv e in fma, the tokens in
+order, one division), the row's RMSNorm 1 / sqrt(mean + eps) times its weight, and GPT-J's pairs on the last 64 dims
+turned at the block's first position (YaRN's frequencies at compress_rope_theta), rounded to bf16 once. Each row must be
+within the float64 bound of the host's (`ernie5_5/hca.zig`), from rows near the start, the first block, a prompt chunk
+and the 1M context's last blocks; gate 4 sets every exponent to 0 (score = 4 - ape), so each pool's sums are exact, with
+odd kv whose second half cancels the first (`ernie5_5-hca`; two controls: the pool without ape, and the rope at the
+block's last position).
+
+CUDA also checks ERNIE 5.5's HCA attention (`ernie5_5/hca_attn.cu`, `tf_ernie55_hca_chunks`, then the mla image's
+`tf_mla_merge_sink`): core's chunk tiles (`common/mla.cuh`'s `chunks_wide<16>`, the body of `glm_glue`'s
+`tf_glm_chunks_16`) over 512-wide q and keys, a key row its own value, with each row's keys as its list gives them (the
+window's rows, then every compressed row), merged with each head's fp32 sink as a zero-value key. Each output must be
+within the float64 bound of the host's (`ernie5_5/hca.zig`, whose host test holds it to vLLM's softmax over the scores
+and the sink), from rows of one to four keys, the window filling and the first compressed row, a block's last token,
+512 and 513 keys at 32 heads, the 1M context's end (17 chunks) and a prompt chunk; gate 4 sets q to 0, so every weight
+is 1, with 2^15, 3/16 and -2^15 at three positions all rows see and 1/16 elsewhere, so each output is 1/16 and its sums
+exact (`ernie5_5-hca-attn`; three controls: the sinks left out, the sinks times the scale, and the compressed rows not
+counted).
+
+CUDA also checks ERNIE 5.5's VHA (`ernie5_5/hca.cu`, `tf_ernie55_vha`): each dim of a token's 64 attention heads mixed as
+o + V (U^T o) at rank 16, z = U^T o over heads 0 to 31 and 32 to 63, each from 0, the two added once (as two ranks'
+all-reduce of z), and V z in fp32, then o added and the sum rounded to bf16 once. Each
+output must be within the float64 bound of the host's (`ernie5_5/hca.zig`, whose host test holds it to the matrix form
+and to the fold I + V U^T), at a decode token, four tokens and a prompt chunk of 512 dims, four tokens of DSA's 256, and
+widths at and around a block of 256 threads; gate 4 sets U to 1 and V to 1/16, with 2^20, 24 and -2^20 at a dim's first
+three heads and 1/4 at the rest, so z is 39.25 and its sums exact, where bf16's lose the 24 to 2^20 and fp16's overflow
+(`ernie5_5-vha`; two controls: o left out, and U and V read rank-major).
+
+CUDA also checks ERNIE 5.5's inverse rope on the attention output (`ernie5_5/hca.cu`, `tf_ernie55_inv_rope`): each of a
+token's 64 heads with its rope dims 448..511 turned back as GPT-J's pairs at the row's position (the HCA rope's YaRN
+frequencies, the angle their fp32 product with the position), x_e c + x_o s and x_o c - x_e s with each step rounded,
+then bf16, the nope dims copied. Each output must be within the float64 bound of the host's (`ernie5_5/hca.zig`, whose
+host test holds it to vLLM's inverse rope and to the rope undone), sincosf's 2 ulp and the steps 8 units of the terms,
+at rows from position 126, position 0, a prompt chunk from 4,000, position 199,999 (past sincosf's fast range) and the
+1M context's last two positions; with no sums, gate 4 does not apply (`ernie5_5-inv-rope`; two controls: the pairs
+turned forward, and the next position's angle).
+
+CUDA also checks ERNIE 5.5's output gate (`ernie5_5/hca.cu`, `tf_ernie55_out_gate`), the input of HCA's and DSA's
+`wo_b`: each value z times the sigmoid of its gate logit g at torch's two roundings, the sigmoid computed in fp32 as
+`torch.sigmoid` does at bf16 (expf, the add, the division) and cast to bf16, then the product cast to bf16. Each output
+must be within the float64 bound of z sigmoid(g) (expf's 2 ulps, the add, the division and the sigmoid's rounding) and
+between torch's form at both ends of the fp32 sigmoid's error (core's `headGateRange`), at 1, 4 and 64 rows of HCA's
+8,192 values, 64 of DSA's 16,384, 4 of a TP=2 rank's 4,096, and widths around a block's 2,048; with no sums, gate 4
+does not apply (`ernie5_5-out-gate`; two controls: the sigmoid left in fp32 for the product, as core's `tf_gate_rows`
+has it, which only the ends catch, and the sigmoid of -g).
 
 CPU: Qwen3.5-2B's affine projection (4 bits, groups of 64, `cpu_kernels.zig`) at the widths the 2B calls it, one row
 to a 128-row prompt chunk, registered once for each chain count of its projection classes (16; 32 for the delta rule's
