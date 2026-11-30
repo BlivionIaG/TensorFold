@@ -6,6 +6,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 - Metal and CUDA steering: opt-in GLP additive steering for Inkling 2 Mini on Metal at `ffn_out_pre_residual` (`--glp FILE`, `--glp-alpha`, including `--glp-alpha 0` loaded-zero bypass) and standalone DeepSeek-V4.1 paired GLPv3 reader and CUDA contract support (#5330).
 
+- Cortheon: Spanish research requests (including accented capitals) route to research, and small-context servers get a research budget sized to their window; the full-context planner text is unchanged (#5325).
+
 - XPU: the FlashNext standalone runner builds again as well: it also gets its `device_id` import (#5685, thanks @supernovae).
 
 - CI: pull requests run the Linux jobs; the Windows, macOS and second Linux test jobs run on main, nightly and on demand, where landing trains already cover those platforms.
