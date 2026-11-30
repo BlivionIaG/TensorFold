@@ -6,6 +6,12 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 - Metal and CUDA steering: opt-in GLP additive steering for Inkling 2 Mini on Metal at `ffn_out_pre_residual` (`--glp FILE`, `--glp-alpha`, including `--glp-alpha 0` loaded-zero bypass) and standalone DeepSeek-V4.1 paired GLPv3 reader and CUDA contract support (#5330).
 
+- tokenizer: skip the stable prefix during Unicode normalization (#5621). Thanks to @khaine-dev.
+
+- New engines/vulkan_tf: a standalone AMD Vulkan 1.2-1.4 LLM and VLM engine with a Zig SPIR-V compiler, GPU TFQ3 quantizer, C ABI, Python SDK and OpenAI-compatible server (#5711).
+
+- Server: a Qwen Metal run with GLP steering no longer reports a known execution witness; the GLM two-host CUDA recipe passes a rank secret, and the run guide points to the current quick starts (refs #5177, #3624, #3626).
+
 - Server: `/metrics` exports `tensorfold:request_prompt_tokens`, each finished request's prompt tokens (cached ones included) as a histogram under vLLM's name, on vLLM's 1-2-5 buckets up to 1M tokens, so dashboards that read vLLM's prompt-length histogram get a p50/p95 from TensorFold too.
 
 - HIP kernels: Inkling 2 Mini's loop (cross-pass message and the message gate's two halves) as a new `inkling2_loop` kernel group with its launcher and kernel-contract entries at Mini's and the tiny checkpoint's shapes; kernels only, nothing served uses them yet (#5012, part of #4274). Thanks to @AbrahamCete.
@@ -26,8 +32,6 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 - flashnext: decode FP8 PLE rows through a per-table BF16 LUT (#5631). Thanks to @kckylechen1.
 
 - cuda: GLM glue and index warp reductions through tf_common (P3 of #4861) (#5694). Thanks to @devopsfortunato.
-
-
 
 - xpu(tp): cyclic-ring staggered P2P AllGather with per-peer event waits (+38% TP=4 busbw) (#5686). Thanks to @supernovae.
 
@@ -64,6 +68,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 - Inkling 2 Mini on Metal: DFlash2 drafting now uses the shared adaptive draft-length rules (per-slot walk chances, fixed-block slack, copy-first and per-lane proposal clearing), so draft lengths follow each slot; drafted tokens match plain decoding (#5619, refs #3621).
 
 - Living Weights: with `--slide` and `--slide-forget`, the server counts how often each learned fact fires in successful requests and keeps the counts and pins in the folder; `POST /v1/slide/facts/ID/pin` pins or unpins a fact, and a lesson that finds the pocket full retires the least-used unpinned fact through the checked delete before it retries; without `--slide-forget` nothing new is counted or written (#2026).
+
+- Qwen3.8-27B on CUDA with `--kv-cache fp8`: `TF_QWEN_DECODE_W2=1` (off by default) sends a decode window of 6 to 10 rows of one stream over a whole cache of at least 139,264 tokens through a warp-per-tile attention kernel with two blocks an SM, where MT2 is not taken; its partials are byte-identical to `tf_q35_attn_rows8_whole`'s, so tokens are unchanged (#5640, refs #5309).
 
 - Qwen3.8-27B on CUDA with `--kv-cache fp8`: `TF_QWEN_PROMPT_SPLITK=1` (off by default) runs a prompt chunk of at most 64 rows through split passes that spread the cached keys over every SM, so a short turn after a long kept conversation reaches its first token sooner; outputs are byte-identical to the tile kernel's, and `TF_QWEN_PROMPT_SPLITK_VERIFY=1` checks every such chunk against it (#5507, refs #5309).
 
