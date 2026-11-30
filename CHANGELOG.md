@@ -6,6 +6,10 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 - Metal and CUDA steering: opt-in GLP additive steering for Inkling 2 Mini on Metal at `ffn_out_pre_residual` (`--glp FILE`, `--glp-alpha`, including `--glp-alpha 0` loaded-zero bypass) and standalone DeepSeek-V4.1 paired GLPv3 reader and CUDA contract support (#5330).
 
+- CI: pull requests run the Linux jobs; the Windows, macOS and second Linux test jobs run on main, nightly and on demand, where landing trains already cover those platforms.
+
+- XPU: the Qwen3.8-27B runner builds again: it gets its `device_id` import (#5646, fixes #5629, thanks @devopsfortunato).
+
 - Kolibri-1 on Metal, slice 1: core Metal blocks and a synthetic-checkpoint forward, checked by an exact token and route gate against a float64 reference; no served path changes yet (#5529). Thanks to @jschmied.
 
 - Tests: the start-CLI Ctrl-C test for deferred downloads works when the test runner was started with SIGINT ignored.
