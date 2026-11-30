@@ -6,6 +6,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 - Metal and CUDA steering: opt-in GLP additive steering for Inkling 2 Mini on Metal at `ffn_out_pre_residual` (`--glp FILE`, `--glp-alpha`, including `--glp-alpha 0` loaded-zero bypass) and standalone DeepSeek-V4.1 paired GLPv3 reader and CUDA contract support (#5330).
 
+- Server: `/metrics` exports `tensorfold:request_prompt_tokens`, each finished request's prompt tokens (cached ones included) as a histogram under vLLM's name, on vLLM's 1-2-5 buckets up to 1M tokens, so dashboards that read vLLM's prompt-length histogram get a p50/p95 from TensorFold too.
+
 - HIP kernels: Inkling 2 Mini's loop (cross-pass message and the message gate's two halves) as a new `inkling2_loop` kernel group with its launcher and kernel-contract entries at Mini's and the tiny checkpoint's shapes; kernels only, nothing served uses them yet (#5012, part of #4274). Thanks to @AbrahamCete.
 
 - deepseek_v41: CUDA decode attention runs a 24-head share's partial last head tile (#5480). Thanks to @Defilan.
