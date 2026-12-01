@@ -6,6 +6,12 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 - Metal and CUDA steering: opt-in GLP additive steering for Inkling 2 Mini on Metal at `ffn_out_pre_residual` (`--glp FILE`, `--glp-alpha`, including `--glp-alpha 0` loaded-zero bypass) and standalone DeepSeek-V4.1 paired GLPv3 reader and CUDA contract support (#5330).
 
+- Tests: the prompt-cache borrowed-spill test waits on the write's completion instead of on scheduling, so it no longer flakes under load.
+
+- Build: Windows host steps skip the WindowsApps python3 alias, so the Metal lint step runs there (fixes the Windows failure from #5691).
+
+
+
 - HIP: Inkling 2 Mini's per-stream state and prompt snapshots on one HIP rank, saved and restored byte for byte (not yet used by serving). Thanks @AbrahamCete.
 
 - Inkling 2 Mini on Metal: plain decode can pick its tokens on the GPU with TF_INK2_GPU_TOKENS=1 (default off); tokens are unchanged and decode is 2.5-5% faster from 510 to 16K tokens on an M5 Ultra (#5655).
