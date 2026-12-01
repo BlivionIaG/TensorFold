@@ -12,8 +12,11 @@ const Stream = cuda.Stream;
 /// HF's RMSNorm points: bf16(w * bf16(h * inv)), the residual rounded at each add.
 const round = true;
 
-/// A stream's rows in one forward: its slot, first position, tokens.
-pub const Chain = struct { slot: usize, p0: usize, tokens: []const u32 };
+/// An image splice inside a prompt chunk: destination token row in the chunk, source row in `image_rows`, count.
+pub const ImageSplice = struct { dst_row: usize, src_row: usize, count: usize };
+
+/// A stream's rows in one forward: its slot, first position, tokens, and optional encoded image splices.
+pub const Chain = struct { slot: usize, p0: usize, tokens: []const u32, image_rows: u64 = 0, image_splices: []const ImageSplice = &.{} };
 
 const Pass = struct {
     m: *const Model,
@@ -23,17 +26,23 @@ const Pass = struct {
     rows: usize,
     prompt: bool,
 
-    /// out = x w: FP4 prompt rows on the prompt GEMM, the rest on the lane a round at a time (bits free of chunk cuts).
+    /// out = x w: W8A8 INT8 (`IMMA.8816`), FP16 ref (`HMMA.884`), FP4 prompt GEMM, affine-4, or lane.
     fn project(p: Pass, w: wts.Proj, x: u64, out: u64, rows: usize) !void {
-        if (w == .affine4) return affine(p.m, p.k, p.s, w.affine4, x, out, rows, p.prompt);
-        const lin = p.k.linear();
-        const in: cuda.qlinear.Rows = .{ .x = x, .part = p.m.s.part };
-        if (p.prompt and w == .nvfp4) return lin.prompt(p.s, w, in, out, rows);
-        var at: usize = 0;
-        while (at < rows) : (at += mdl.round_rows) {
-            const n = @min(mdl.round_rows, rows - at);
-            const slice: cuda.qlinear.Rows = .{ .x = x + at * w.inputs() * 2, .part = in.part };
-            try lin.decode(p.s, w, slice, out + at * w.outputs() * 2, n);
+        switch (w) {
+            .hi2_i8 => |wi| return p.k.denseGemmI8(p.s, x, wi.w_i8, wi.scale_f32, out, p.m.s.hi2_scratch, rows, wi.n, wi.k),
+            .hi2_bf16 => |wb| return p.k.denseGemmF16(p.s, x, wb.w_bf16, out, rows, wb.n, wb.k),
+            .q => |qw| {
+                if (qw == .affine4) return affine(p.m, p.k, p.s, qw.affine4, x, out, rows, p.prompt);
+                const lin = try p.k.linear();
+                const in: cuda.qlinear.Rows = .{ .x = x, .part = p.m.s.part };
+                if (p.prompt and qw == .nvfp4) return lin.prompt(p.s, qw, in, out, rows);
+                var at: usize = 0;
+                while (at < rows) : (at += mdl.round_rows) {
+                    const n = @min(mdl.round_rows, rows - at);
+                    const slice: cuda.qlinear.Rows = .{ .x = x + at * qw.inputs() * 2, .part = in.part };
+                    try lin.decode(p.s, qw, slice, out + at * qw.outputs() * 2, n);
+                }
+            },
         }
     }
 
@@ -89,12 +98,11 @@ const Pass = struct {
     fn sliding(p: Pass, l: usize) !void {
         const x = p.m.s;
         const m = p.m;
-        const w: cuda.window_attention.Window = .{ .h = c.query_heads, .hk = c.kv_heads, .d = c.head_dim, .win = c.sliding_window, .ring = mdl.ring, .scale = kern.scale };
         if (p.prompt) {
             const off = p.chains[0].slot * mdl.ring * mdl.kv_width * 2;
-            return p.k.win.prompt(p.s, x.q, m.ringOf(l, false) + off, m.ringOf(l, true) + off, x.att, p.chains[0].p0, p.rows, w);
+            return p.k.slidingPrompt(p.s, x.q, m.ringOf(l, false) + off, m.ringOf(l, true) + off, x.att, p.chains[0].p0, p.rows, mdl.ring);
         }
-        try p.k.win.decode(p.s, x.q, m.ringOf(l, false), m.ringOf(l, true), x.att, x.pos, x.slot, w, 0, p.rows);
+        try p.k.slidingDecode(p.s, x.q, m.ringOf(l, false), m.ringOf(l, true), x.att, x.pos, x.slot, p.rows, mdl.ring);
     }
 
     /// Every key [0, pos] of the stream's pages.
@@ -158,6 +166,15 @@ pub fn forward(m: *const Model, k: *const Kernels, s: Stream, chains: []const Ch
     if (m.w.embed_affine) |e| {
         try k.embed.affine4(s, x.ids, e[0], e[1], e[2], x.h, rows, c.hidden);
     } else try k.embed.bf16(s, x.ids, m.w.embed, x.h, rows, c.hidden);
+    var splice_base: usize = 0;
+    for (chains) |ch| {
+        for (ch.image_splices) |sp| {
+            const dst = x.h + (splice_base + sp.dst_row) * c.hidden * 2;
+            const src = ch.image_rows + sp.src_row * c.hidden * 2;
+            try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(dst, src, sp.count * c.hidden * 2, s.handle), "cuMemcpyDtoDAsync");
+        }
+        splice_base += ch.tokens.len;
+    }
     var conv_at: usize = 0;
     var full_at: usize = 0;
     var sliding_at: usize = 0;
@@ -182,19 +199,26 @@ pub fn forward(m: *const Model, k: *const Kernels, s: Stream, chains: []const Ch
     try commitAll(m, k, s, chains, prompt);
     if (heads == 0) return;
     const hx = x.x + head0 * c.hidden * 2;
-    if (m.w.head == .affine4) return affine(m, k, s, m.w.head.affine4, hx, x.logits, heads, false);
-    try k.linear().decode(s, m.w.head, .{ .x = hx, .part = x.part }, x.logits, heads);
+    switch (m.w.head) {
+        .hi2_i8 => |wi| return k.denseGemmI8(s, hx, wi.w_i8, wi.scale_f32, x.logits, x.hi2_scratch, heads, wi.n, wi.k),
+        .hi2_bf16 => |wb| return k.denseGemmF16(s, hx, wb.w_bf16, x.logits, heads, wb.n, wb.k),
+        .q => |qw| {
+            if (qw == .affine4) return affine(m, k, s, qw.affine4, hx, x.logits, heads, false);
+            try (try k.linear()).decode(s, qw, .{ .x = hx, .part = x.part }, x.logits, heads);
+        },
+    }
 }
 
 /// out = x q for MLX affine-4: a prompt chunk's GEMM, or decode rows on their 64-value sums, a verify tile at a time.
 fn affine(m: *const Model, k: *const Kernels, s: Stream, q: cuda.qlinear.Affine4, x: u64, out: u64, rows: usize, prompt: bool) !void {
-    if (prompt) return k.affine.prompt(s, x, q, out, rows);
+    const a = k.affine orelse return error.BuiltWithoutKernels;
+    if (prompt) return a.prompt(s, x, q, out, rows);
     try k.act.groupSums(s, x, q.k, m.s.sums, rows, q.k);
-    const tile = k.affine.verifyRows();
+    const tile = a.verifyRows();
     var at: usize = 0;
     while (at < rows) : (at += tile) {
         const n = @min(tile, rows - at);
-        try k.affine.verify(s, x + at * q.k * 2, m.s.sums + at * (q.k / 64) * 4, q, out + at * q.n * 2, n);
+        try a.verify(s, x + at * q.k * 2, m.s.sums + at * (q.k / 64) * 4, q, out + at * q.n * 2, n);
     }
 }
 

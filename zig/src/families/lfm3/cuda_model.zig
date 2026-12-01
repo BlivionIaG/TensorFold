@@ -60,6 +60,7 @@ pub const Scratch = struct {
     pm: u64,
     pl: u64,
     part: u64, // the lane's slice partials (where clusters do not meet them)
+    hi2_scratch: u64, // W8A8 INT8 dynamic activation quantization scratch (i8 + f32 row scales)
     snaps: u64, // bf16 [conv_layers][round_rows][6][hidden]: each window row's conv state after it
     logits: u64, // bf16 [round_rows, vocab]
 };
@@ -274,6 +275,7 @@ pub const Model = struct {
             .pm = try m.alloc(parts * 4),
             .pl = try m.alloc(parts * 4),
             .part = try m.alloc(m.partBytes(k)),
+            .hi2_scratch = try m.alloc(std.mem.alignForward(usize, r * c.intermediate, 256) + std.mem.alignForward(usize, r * 4, 256)),
             .snaps = try m.alloc(conv_layers * round_rows * state_rows * h * 2),
             .logits = try m.alloc(round_rows * c.vocab * 2),
         };
@@ -313,11 +315,14 @@ pub const Model = struct {
     }
 };
 
-/// A lane weight's slice partials at `rows` (affine-4 projections take none).
+/// A lane weight's slice partials at `rows` (affine-4 and W8A8 dense projections take none).
 fn partOf(k: *const kern.Kernels, rows: usize, p: wts.Proj) usize {
     return switch (p) {
-        .nvfp4, .bf16, .fp8g, .fp8, .mxfp8 => |q| k.lane.partBytes(rows, q),
-        else => 0,
+        .q => |qw| switch (qw) {
+            .nvfp4, .bf16, .fp8g, .fp8, .mxfp8 => |q| if (k.lane) |l| l.partBytes(rows, q) else 0,
+            else => 0,
+        },
+        .hi2_i8, .hi2_bf16 => 0,
     };
 }
 

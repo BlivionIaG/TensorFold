@@ -91,7 +91,7 @@ pub fn processor(a: std.mem.Allocator, bytes: []const u8) !void {
     if (bounds != .object) return error.BadLfm3Processor;
     const lower = bounds.object.get("shortest_edge") orelse return error.BadLfm3Processor;
     const upper = bounds.object.get("longest_edge") orelse return error.BadLfm3Processor;
-    if (lower != .integer or upper != .integer or lower.integer != min_pixels or upper.integer != max_pixels)
+    if (lower != .integer or upper != .integer or lower.integer != min_pixels or upper.integer < min_pixels or upper.integer > max_pixels)
         return error.BadLfm3Processor;
 }
 

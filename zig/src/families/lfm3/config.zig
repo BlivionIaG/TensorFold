@@ -57,8 +57,10 @@ pub fn ring(rows: usize) usize {
 }
 
 pub const Width = struct { bits: u8, group: u16 };
-/// The projections' storage: MLX affine at `quant`'s widths, ModelOpt NVFP4 (FFN) or block FP8 (FFN, q/k/v/o).
-pub const Scheme = enum { mlx_affine, modelopt_nvfp4, fp8_block };
+/// The projections' storage: MLX affine at `quant`'s widths, ModelOpt NVFP4 (FFN), block FP8 (FFN, q/k/v/o), or dense BF16.
+pub const Scheme = enum { mlx_affine, modelopt_nvfp4, fp8_block, bf16 };
+/// The width `quant` reports for a dense BF16 export (quantized online on GPU for CUDA).
+pub const bf16_width: Width = .{ .bits = 16, .group = 1 };
 /// The width `quant` reports for a ModelOpt NVFP4 export (its FFN): 4 bits in groups of 16.
 pub const nvfp4_width: Width = .{ .bits = 4, .group = 16 };
 /// The width `quant` reports for a block FP8 export: 8 bits, one scale a 128 x 128 block.
@@ -204,7 +206,7 @@ fn text(o: Object, kind: Kind) !usize {
     try boolean(o, "conv_bias", false);
     try boolean(o, "tie_word_embeddings", true);
     try boolean(o, "use_sandwich_norm", true);
-    try string(o, "dtype", "bfloat16");
+    if (o.contains("dtype")) try string(o, "dtype", "bfloat16");
     try number(o, "norm_eps", 1e-5);
     try layerTypes(o, &schedule);
     const rope = try object(try field(o, "rope_parameters"));
@@ -231,15 +233,20 @@ fn rotary(o: Object, theta: f64, partial: f64) !void {
     }
 }
 
-fn vision(root: Object) !void {
+fn vision(root: Object, omni: bool) !void {
     try boolean(root, "tie_word_embeddings", true);
     try boolean(root, "projector_bias", true);
     try string(root, "projector_hidden_act", "gelu");
     try number(root, "projector_layer_norm_eps", 1e-6);
     try geometry(root, .{
-        .{ "downsample_factor", 2 },   .{ "projector_hidden_size", 4096 },   .{ "image_token_id", 125030 },
-        .{ "video_token_id", 125029 }, .{ "vision_start_token_id", 125009 }, .{ "vision_end_token_id", 125010 },
+        .{ "downsample_factor", 2 }, .{ "projector_hidden_size", 4096 }, .{ "image_token_id", 125030 },
+        .{ "video_token_id", 125029 },
     });
+    if (!omni) {
+        try geometry(root, .{
+            .{ "vision_start_token_id", 125009 }, .{ "vision_end_token_id", 125010 },
+        });
+    }
     const o = try object(try field(root, "vision_config"));
     try string(o, "model_type", "lfm3_vl_vision");
     try string(o, "dtype", "bfloat16");
@@ -406,7 +413,7 @@ fn equalQuant(a: Quant, b: Quant) bool {
 /// The backends a decoder of this admission runs on.
 pub const Backend = enum { metal, cuda, xpu };
 
-/// Whether `backend` serves this scheme: NVFP4 and block FP8 are CUDA's only, Metal and XPU refuse them by name.
+/// Whether `backend` serves this scheme: NVFP4, block FP8 and BF16 are CUDA's only, Metal and XPU refuse them by name.
 pub fn servedOn(config: *const Config, backend: Backend) !void {
     return switch (config.scheme) {
         .mlx_affine => {},
@@ -419,6 +426,11 @@ pub fn servedOn(config: *const Config, backend: Backend) !void {
             .cuda => {},
             .metal => error.Lfm3Fp8BlockNotOnMetal,
             .xpu => error.Lfm3Fp8BlockNotOnXpu,
+        },
+        .bf16 => switch (backend) {
+            .cuda => {},
+            .metal => error.Lfm3Bf16NotOnMetal,
+            .xpu => error.Lfm3Bf16NotOnXpu,
         },
     };
 }
@@ -434,6 +446,10 @@ pub fn servedProblem(err: anyerror) ?[]const u8 {
             "Metal serves LFM3's MLX affine exports (4, 6 or 8 bits)",
         error.Lfm3Fp8BlockNotOnXpu => "Lfm3Fp8BlockNotOnXpu: LFM3's block FP8 export is served on CUDA; " ++
             "the Intel GPU engine reads LFM3 in MLX affine 4-bit, group 64",
+        error.Lfm3Bf16NotOnMetal => "Lfm3Bf16NotOnMetal: LFM3-Omni BF16 is served on CUDA (quantized to W8A8 INT8); " ++
+            "Metal serves LFM3's MLX affine exports (4, 6 or 8 bits)",
+        error.Lfm3Bf16NotOnXpu => "Lfm3Bf16NotOnXpu: LFM3-Omni BF16 is served on CUDA (quantized to W8A8 INT8); " ++
+            "the Intel GPU engine reads LFM3 in MLX affine 4-bit, group 64",
         else => null,
     };
 }
@@ -445,14 +461,18 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Config {
     const root = try object(try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .allocate = .alloc_always }));
     const tag = try field(root, "model_type");
     if (tag != .string) return error.BadLfm3Config;
-    const kind: Kind = if (std.mem.eql(u8, tag.string, "lfm3")) .text else if (std.mem.eql(u8, tag.string, "lfm3_vl")) .vision_language else return error.UnsupportedLfm3Config;
+    const is_omni = std.mem.eql(u8, tag.string, "lfm3_omni");
+    const kind: Kind = if (std.mem.eql(u8, tag.string, "lfm3")) .text else if (std.mem.eql(u8, tag.string, "lfm3_vl") or is_omni) .vision_language else return error.UnsupportedLfm3Config;
     const language = if (kind == .text) root else try object(try field(root, "text_config"));
     const context = try text(language, kind);
-    if (kind == .vision_language) try vision(root);
+    if (kind == .vision_language) try vision(root, is_omni);
     if (root.get("quantization") == null) if (root.get("quantization_config")) |qc| if (try modelopt(qc, kind))
         return .{ .arena = arena, .kind = kind, .context = context, .scheme = .modelopt_nvfp4, .quant = .{ .global = nvfp4_width } };
     if (root.get("quantization") == null) if (root.get("quantization_config")) |qc| if (try compressed(qc, kind))
         return .{ .arena = arena, .kind = kind, .context = context, .scheme = .fp8_block, .quant = .{ .global = fp8_width } };
+    if (is_omni and root.get("quantization") == null and root.get("quantization_config") == null) {
+        return .{ .arena = arena, .kind = kind, .context = context, .scheme = .bf16, .quant = .{ .global = bf16_width } };
+    }
     const q = try quantization(a, root.get("quantization") orelse root.get("quantization_config") orelse
         return error.UnsupportedLfm3Quantization);
     if (root.get("quantization_config")) |other| {

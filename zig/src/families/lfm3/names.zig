@@ -4,9 +4,14 @@ const std = @import("std");
 pub const Namespace = enum {
     bare,
     wrapped,
+    omni,
 
     pub fn prefix(n: Namespace) []const u8 {
-        return if (n == .bare) "model." else "language_model.model.";
+        return switch (n) {
+            .bare => "model.",
+            .wrapped => "language_model.model.",
+            .omni => "model.language_model.",
+        };
     }
 };
 
@@ -69,6 +74,16 @@ pub fn detect(bare: bool, wrapped: bool) !Namespace {
     if (bare and wrapped) return error.MixedNamespaces;
     if (!bare and !wrapped) return error.MissingTensor;
     return if (bare) .bare else .wrapped;
+}
+
+/// The namespace of a header across bare, wrapped (`lfm3_vl`), and omni (`model.language_model.`).
+pub fn detectAll(bare: bool, wrapped: bool, omni: bool) !Namespace {
+    const count: usize = @as(usize, @intFromBool(bare)) + @as(usize, @intFromBool(wrapped)) + @as(usize, @intFromBool(omni));
+    if (count > 1) return error.MixedNamespaces;
+    if (count == 0) return error.MissingTensor;
+    if (bare) return .bare;
+    if (wrapped) return .wrapped;
+    return .omni;
 }
 
 /// The embedding's packed weight under `namespace`, the tensor `detect` looks for.

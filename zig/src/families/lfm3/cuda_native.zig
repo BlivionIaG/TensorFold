@@ -10,13 +10,17 @@ const N = liquid.native.Native(struct {
     pub const mdl = @import("cuda_model.zig");
     pub const be = @import("cuda_backend.zig");
     pub const snap = @import("cuda_snap.zig");
+    pub const vision = @import("cuda_vision.zig");
     pub const pages_env = "TENSORFOLD_LFM3_KV_PAGES";
     pub fn check(_: anytype) !void {} // the admission already fixed the layer schedule
 });
 
 pub const model_type = "lfm3";
-pub const formats: []const []const u8 = &.{ "mlx-q4g64", "modelopt-nvfp4", "fp8-block128" };
+pub const cuda_also_model_types: []const []const u8 = &.{"lfm3_omni"};
+pub const formats: []const []const u8 = &.{ "mlx-q4g64", "modelopt-nvfp4", "fp8-block128", "bf16" };
 pub const default_context: i64 = 32768;
+pub const default_image_tokens: u32 = @import("cuda_vision.zig").default_budget;
+pub const vision = @import("cuda_vision.zig");
 pub const max_segments: u32 = 1;
 pub const explains_open = true;
 pub const prompt_rows = N.prompt_rows;
@@ -43,7 +47,9 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.PastContext => "the prompt and its reply exceed this server's context window: shorten it or lower max_tokens",
         error.NoFreeSlot => "every stream's caches are in use: retry once another request ends",
         error.NoDraftHead => "LFM3 on CUDA has no draft head: it drafts from the prompt's own text",
-        error.Lfm3TextOnly => "LFM3-1.7B is a text model, and LFM3-VL's image tower is not built on CUDA yet: this request has images",
+        error.Lfm3TextOnly => "this model or open has no vision tower loaded: pass --vision with an LFM3-VL / LFM3-Omni checkpoint",
+        error.InvalidLfm3ImageBudget => "LFM3 --image-tokens must be between 64 and 4096 (and --max-images >= 1)",
+        error.UnexpectedLfm3VisionTensor => "this LFM3 checkpoint's vision tower tensors do not match the supported layout",
         error.StructuresUnsupported => "structured output is not built for LFM3 on CUDA yet",
         error.NonFiniteLogits => "the model's logits went non-finite at this row: the request is stopped rather than answered from them",
         error.CapturedKernels => "LFM3 runs on the engine's own kernels: unset TENSORFOLD_CUDA_KERNELS",

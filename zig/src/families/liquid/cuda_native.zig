@@ -13,6 +13,7 @@ pub fn Native(comptime F: type) type {
         const be = F.be;
         const snap = F.snap;
         const Pages = @import("cuda_snap.zig").Pages;
+        const has_vision = @hasDecl(F, "vision");
 
         pub const prompt_rows: u32 = be.prompt_rows;
         /// A kept state is the caches through its position and nothing past it (no draft head reads a token on).
@@ -23,9 +24,26 @@ pub fn Native(comptime F: type) type {
         /// The server's reading of the room left after the weights; null if unreadable.
         pub const Room = struct { ctx: *anyopaque, read: *const fn (*anyopaque) ?u64 };
         /// No `precision` field: the server refuses --precision for this family by name.
-        pub const Options = struct { context: usize, drafts: bool, segments: usize = 1, slide: bool = false, lanes: u32 = 8, lanes_fixed: bool = false, room: ?Room = null };
+        pub const Options = if (has_vision)
+            struct { context: usize, drafts: bool, segments: usize = 1, slide: bool = false, lanes: u32 = 8, lanes_fixed: bool = false, room: ?Room = null, vision: ?F.vision.Limits = null }
+        else
+            struct { context: usize, drafts: bool, segments: usize = 1, slide: bool = false, lanes: u32 = 8, lanes_fixed: bool = false, room: ?Room = null };
 
-        pub const Loaded = struct {
+        pub const Loaded = if (has_vision) struct {
+            backend: lanes.backend.Backend,
+            facts: lanes.Model,
+            rows: u32,
+            stream_bytes: usize,
+            free_streams: u32,
+            ctx: *anyopaque,
+            deinit: *const fn (*anyopaque) void,
+            target: *be.Liquid,
+            /// The attention caches as pages of the core pool (null: every stream owns a window, made at open).
+            layout: ?kv.Layout = null,
+            /// With a layout: the first stream's rows are pages too, a window of them set aside by the plan.
+            engine_paged: bool = true,
+            vision: ?*F.vision.Vision = null,
+        } else struct {
             backend: lanes.backend.Backend,
             facts: lanes.Model,
             rows: u32,
@@ -40,7 +58,15 @@ pub fn Native(comptime F: type) type {
             engine_paged: bool = true,
         };
 
-        const Owned = struct { gpa: std.mem.Allocator, w: wts.Weights, k: kern.Kernels, s: cuda.Stream, m: mdl.Model, lb: be.Liquid };
+        const Owned = struct {
+            gpa: std.mem.Allocator,
+            w: wts.Weights,
+            k: kern.Kernels,
+            s: cuda.Stream,
+            m: mdl.Model,
+            lb: be.Liquid,
+            v: if (has_vision) ?*F.vision.Vision else void = if (has_vision) null else {},
+        };
 
         /// Streams to allocate in `room`: as asked, else the most that fit; a fixed count past them refuses.
         fn fit(room: u64, asked: u32, fixed: bool, plan: anytype) !usize {
@@ -96,6 +122,11 @@ pub fn Native(comptime F: type) type {
             own.w = try wts.load(gpa, io, ctx.d, own.s, &own.k, dir, null);
             errdefer own.w.deinit();
             try F.check(&own.w.config);
+            if (comptime has_vision) if (o.vision) |limits| {
+                if (own.w.config.kind != .vision_language) return error.Lfm3TextOnly;
+                own.v = try F.vision.Vision.open(gpa, io, ctx.d, own.s, &own.k, dir, limits);
+            };
+            errdefer if (comptime has_vision) if (own.v) |vis| vis.deinit();
             const context = @min(mdl.Model.positions(o.context), own.w.config.context);
             const paged = try pagesOn();
             const plan: Plan = .{ .own = own, .d = ctx.d, .context = context, .paged = paged };
@@ -111,6 +142,21 @@ pub fn Native(comptime F: type) type {
             errdefer own.m.deinit();
             own.lb = try be.Liquid.init(gpa, ctx.d, &own.m, &own.k, own.s);
             errdefer own.lb.deinit();
+            if (comptime has_vision) {
+                own.lb.vision = own.v;
+                return .{
+                    .backend = own.lb.backend(),
+                    .facts = own.lb.facts(),
+                    .rows = be.max_window,
+                    .stream_bytes = mdl.Model.streamBytes(context),
+                    .free_streams = @intCast(n),
+                    .ctx = own,
+                    .deinit = release,
+                    .target = &own.lb,
+                    .layout = if (paged) own.m.layout() else null,
+                    .vision = own.v,
+                };
+            }
             return .{
                 .backend = own.lb.backend(),
                 .facts = own.lb.facts(),
@@ -184,6 +230,7 @@ pub fn Native(comptime F: type) type {
             const own: *Owned = @ptrCast(@alignCast(p));
             own.lb.deinit();
             own.m.deinit();
+            if (comptime has_vision) if (own.v) |vis| vis.deinit();
             own.w.deinit();
             own.s.deinit();
             own.k.deinit();

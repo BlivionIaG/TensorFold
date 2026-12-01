@@ -7,7 +7,40 @@ const admit = @import("weights.zig");
 const kern = @import("cuda_kernels.zig");
 
 const DeviceBuffer = cuda.DeviceBuffer;
-pub const Proj = cuda.qlinear.Weight;
+
+pub const Mode = enum(u8) { int8, fp16 };
+
+pub fn modeFromEnv() Mode {
+    const raw = std.c.getenv("TF_LFM3_MODE") orelse return .int8;
+    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(s, "fp16")) return .fp16;
+    return .int8;
+}
+
+pub const DenseInt8 = struct { w_i8: u64, scale_f32: u64, n: usize, k: usize };
+pub const DenseBf16 = struct { w_bf16: u64, n: usize, k: usize };
+
+pub const Proj = union(enum) {
+    q: cuda.qlinear.Weight,
+    hi2_i8: DenseInt8,
+    hi2_bf16: DenseBf16,
+
+    pub fn inputs(self: Proj) usize {
+        return switch (self) {
+            .q => |w| w.inputs(),
+            .hi2_i8 => |w| w.k,
+            .hi2_bf16 => |w| w.k,
+        };
+    }
+
+    pub fn outputs(self: Proj) usize {
+        return switch (self) {
+            .q => |w| w.outputs(),
+            .hi2_i8 => |w| w.n,
+            .hi2_bf16 => |w| w.n,
+        };
+    }
+};
 
 /// Rows of the stacked attention projection: q (16 x 128), k and v (4 x 128 each), the 16 head gates.
 pub const qkvg_rows = c.query_heads * c.head_dim + 2 * c.kv_heads * c.head_dim + c.query_heads;
@@ -68,8 +101,8 @@ pub const Weights = struct {
     }
 };
 
-/// The largest staged projection: conv in (3 x 2048 rows) in bf16, or the FFN's w1 and w3 as FP8 codes.
-pub const stage_bytes = @max(3 * c.hidden * c.hidden * 2, 2 * c.intermediate * c.hidden) + 4 * 256;
+/// The largest staged projection: FFN's stacked w1 and w3 (2 * 7680 * 2048 bf16) for online GPU W8A8 quantization.
+pub const stage_bytes = @max(3 * c.hidden * c.hidden * 2, 2 * c.intermediate * c.hidden * 2) + 4 * 256;
 
 const Ctx = struct {
     w: *Weights,
@@ -96,12 +129,36 @@ const Ctx = struct {
         return x.pack(x.stage.ptr, n, k);
     }
 
+    /// bf16 projections [n_i, k] stacked along n, quantized online to W8A8 INT8 (`IMMA.8816`) or kept dense BF16 (`HMMA.884`).
+    fn bf16Dense(x: *Ctx, names: []const []const u8, ns: []const usize, k: usize, as_int8: bool) !Proj {
+        var n: usize = 0;
+        var buf: [192]u8 = undefined;
+        for (names, ns) |name, rows| {
+            const t = try x.ck.expect(try std.fmt.bufPrint(&buf, "{s}.weight", .{name}), .bf16, &.{ rows, k });
+            if ((n + rows) * k * 2 > x.stage.len) return error.StageTooSmall;
+            try x.stage.upload(n * k * 2, t.bytes);
+            n += rows;
+        }
+        if (as_int8) {
+            const w_i8 = try x.w.alloc(x.d, n * k);
+            const scale_f32 = try x.w.alloc(x.d, n * 4);
+            try x.k.quantizeBf16ToI8(x.s, x.stage.ptr, w_i8, scale_f32, n, k);
+            try x.s.synchronize();
+            return .{ .hi2_i8 = .{ .w_i8 = w_i8, .scale_f32 = scale_f32, .n = n, .k = k } };
+        }
+        const out = try x.w.alloc(x.d, n * k * 2);
+        try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(out, x.stage.ptr, n * k * 2, x.s.handle), "cuMemcpyDtoDAsync");
+        try x.s.synchronize();
+        return .{ .hi2_bf16 = .{ .w_bf16 = out, .n = n, .k = k } };
+    }
+
     /// bf16 rows [n, k] on the device as a `.bf16` lane weight.
     fn pack(x: *Ctx, src: u64, n: usize, k: usize) !Proj {
+        const p = x.k.pack orelse return error.BuiltWithoutKernels;
         const out = try x.w.alloc(x.d, cuda.modelopt.padded(n) * k * 2);
-        try x.k.pack.bf16Lane(x.s, src, out, n, k);
+        try p.bf16Lane(x.s, src, out, n, k);
         try x.s.synchronize(); // the next projection's staging overwrites this one's
-        return .{ .bf16 = cuda.modelopt.bf16Weight(out, n, k) };
+        return .{ .q = .{ .bf16 = cuda.modelopt.bf16Weight(out, n, k) } };
     }
 
     /// MLX affine-4 projections (g64) [n_i, k] stacked along n, packed as one into the affine tiles.
@@ -129,10 +186,11 @@ const Ctx = struct {
 
     /// Affine-4 tiles of words, scales and biases [n, k] already on the device.
     fn affineFrom(x: *Ctx, raw: [3]u64, n: usize, k: usize) !Proj {
+        const a = x.k.affine orelse return error.BuiltWithoutKernels;
         const l = cuda.qlinear.Affine4.layout(n, k);
         const q: cuda.qlinear.Affine4 = .{ .w = try x.w.alloc(x.d, l.words), .s = try x.w.alloc(x.d, l.scales), .b = try x.w.alloc(x.d, l.scales), .n = n, .k = k, .npad = l.npad };
-        try x.k.affine.pack(x.s, raw[0], raw[1], raw[2], q);
-        return .{ .affine4 = q };
+        try a.pack(x.s, raw[0], raw[1], raw[2], q);
+        return .{ .q = .{ .affine4 = q } };
     }
 
     /// NVFP4 projections [n_i, k] sharing one tensor scale, stacked along n as one `.nvfp4` lane weight.
@@ -156,15 +214,17 @@ const Ctx = struct {
             try x.stage.upload(codes_bytes + at * k / 16, blocks.bytes);
             at += rows;
         }
+        const p = x.k.pack orelse return error.BuiltWithoutKernels;
         const words = try x.w.alloc(x.d, cuda.modelopt.padded(n) * k / 2);
         const tiles = try x.w.alloc(x.d, cuda.modelopt.padded(n) * k / 16);
-        try x.k.pack.fp4Lane(x.s, x.stage.ptr, x.stage.ptr + codes_bytes, words, tiles, n, k);
+        try p.fp4Lane(x.s, x.stage.ptr, x.stage.ptr + codes_bytes, words, tiles, n, k);
         try x.s.synchronize();
-        return .{ .nvfp4 = cuda.nvfp4.weight(words, tiles, global.?, n, k) };
+        return .{ .q = .{ .nvfp4 = cuda.nvfp4.weight(words, tiles, global.?, n, k) } };
     }
 
     /// Block FP8 projections [n_i, k] stacked along n as one `.fp8g` lane weight, a block's scale each 64 inputs.
     fn fp8(x: *Ctx, names: []const []const u8, ns: []const usize, k: usize) !Proj {
+        const p = x.k.pack orelse return error.BuiltWithoutKernels;
         const b = c.fp8_block;
         var buf: [192]u8 = undefined;
         var n: usize = 0;
@@ -182,13 +242,13 @@ const Ctx = struct {
             at += rows;
         }
         const words = try x.w.alloc(x.d, cuda.modelopt.padded(n) * k);
-        try x.k.pack.fp8Lane(x.s, x.stage.ptr, words, n, k);
+        try p.fp8Lane(x.s, x.stage.ptr, words, n, k);
         const tiles = try x.w.gpa.alloc(f32, cuda.fp8.padded(n) * (k / cuda.fp8.group));
         defer x.w.gpa.free(tiles);
         cuda.fp8.packScales(tiles, blocks, n, k);
         const sd = try x.w.upload(x.d, std.mem.sliceAsBytes(tiles));
         try x.s.synchronize();
-        return .{ .fp8g = cuda.fp8.weight(words, sd, n, k) };
+        return .{ .q = .{ .fp8g = cuda.fp8.weight(words, sd, n, k) } };
     }
 };
 
@@ -220,7 +280,7 @@ fn named(b: []u8, prefix: []const u8, suffix: []const u8) ![]const u8 {
 /// Every tensor checked against the admitted geometry and packed for the lane; `layers` caps them (tests).
 pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.Stream, k: *const kern.Kernels, dir: []const u8, layers: ?usize) !Weights {
     var config = try c.Config.read(gpa, io, dir);
-    if (config.kind != .text or (config.scheme == .mlx_affine and !mlxServed(&config))) {
+    if ((config.kind != .text and config.scheme != .bf16) or (config.scheme == .mlx_affine and !mlxServed(&config))) {
         config.deinit();
         return error.UnsupportedLfm3Quantization;
     }
@@ -231,10 +291,14 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.S
     const pre = (try admitted(gpa, &w.config, &ck)).prefix();
     const fp8 = w.config.scheme == .fp8_block;
     const mlx = w.config.scheme == .mlx_affine;
+    const is_bf16 = w.config.scheme == .bf16;
+    const mode = modeFromEnv();
+    const bf16_i8 = is_bf16 and mode == .int8;
     if (!@import("builtin").is_test) {
         if (fp8) std.log.info("LFM3 FP8 on CUDA serves weight-only: FP8 weights, bf16 activations; the export's dynamic FP8 input quantization is not applied", .{});
         if (mlx) std.log.info("LFM3 MLX 4-bit on CUDA serves the export as stored: affine-4 weights, bf16 activations", .{});
-        if (!fp8 and !mlx) std.log.info("LFM3 NVFP4 on CUDA serves weight-only: FP4 weights, bf16 activations; the export's static FP4 input scales are read and not applied", .{});
+        if (is_bf16) std.log.info("LFM3-Omni BF16 on CUDA serves native sm_72 {s} tensor cores (TF_LFM3_MODE={s})", .{ if (bf16_i8) "W8A8 INT8 (IMMA.8816 + IDP.4A)" else "FP16 (HMMA.884)", @tagName(mode) });
+        if (!fp8 and !mlx and !is_bf16) std.log.info("LFM3 NVFP4 on CUDA serves weight-only: FP4 weights, bf16 activations; the export's static FP4 input scales are read and not applied", .{});
     }
     const h = c.hidden;
     var stage = try DeviceBuffer.alloc(d, stage_bytes);
@@ -252,6 +316,17 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.S
         w.embed_affine = e;
         w.head = try x.affineFrom(e, c.vocab, h); // tied: the embedding's own codes as tiles
         try s.synchronize();
+    } else if (is_bf16) {
+        w.embed = try x.tensor(try named(&b1, pre, "embed_tokens.weight"), .bf16, &.{ c.vocab, h });
+        if (bf16_i8) {
+            const w_i8 = try w.alloc(d, c.vocab * h);
+            const scale_f32 = try w.alloc(d, c.vocab * 4);
+            try k.quantizeBf16ToI8(s, w.embed, w_i8, scale_f32, c.vocab, h);
+            try s.synchronize();
+            w.head = .{ .hi2_i8 = .{ .w_i8 = w_i8, .scale_f32 = scale_f32, .n = c.vocab, .k = h } };
+        } else {
+            w.head = .{ .hi2_bf16 = .{ .w_bf16 = w.embed, .n = c.vocab, .k = h } };
+        }
     } else {
         w.embed = try x.tensor(try named(&b1, pre, "embed_tokens.weight"), .bf16, &.{ c.vocab, h });
         w.head = try x.pack(w.embed, c.vocab, h); // tied: the lane's copy of the embedding
@@ -272,8 +347,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.S
             // MLX keeps the depthwise kernel as [channels, taps, 1], torch as [channels, 1, taps]: the same values
             const taps: []const usize = if (mlx) &.{ h, c.conv_taps, 1 } else &.{ h, 1, c.conv_taps };
             l.mixer = .{ .conv = .{
-                .in = if (mlx) try x.affine(&.{in}, &.{3 * h}, h) else try x.bf16(&.{in}, &.{3 * h}, h),
-                .out = if (mlx) try x.affine(&.{out}, &.{h}, h) else try x.bf16(&.{out}, &.{h}, h),
+                .in = if (is_bf16) try x.bf16Dense(&.{in}, &.{3 * h}, h, bf16_i8) else if (mlx) try x.affine(&.{in}, &.{3 * h}, h) else try x.bf16(&.{in}, &.{3 * h}, h),
+                .out = if (is_bf16) try x.bf16Dense(&.{out}, &.{h}, h, bf16_i8) else if (mlx) try x.affine(&.{out}, &.{h}, h) else try x.bf16(&.{out}, &.{h}, h),
                 .weight = try x.tensor(try named(&b3, p, "conv.conv.weight"), .bf16, taps),
             } };
         } else {
@@ -289,7 +364,13 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.S
             const sliding = kind == .sliding_attention;
             var b5: [128]u8 = undefined; // names holds b1 to b4
             const o_proj = try named(&b5, p, "self_attn.o_proj");
-            l.mixer = .{ .attention = if (mlx) .{
+            l.mixer = .{ .attention = if (is_bf16) .{
+                .qkvg = try x.bf16Dense(names[0..3], &.{ qw, kw, kw }, h, bf16_i8),
+                .gate = try x.bf16Dense(names[3..], &.{c.query_heads}, h, false),
+                .out = try x.bf16Dense(&.{o_proj}, &.{h}, qw, bf16_i8),
+                .norms = norms,
+                .sliding = sliding,
+            } else if (mlx) .{
                 .qkvg = try x.affine(&names, &.{ qw, kw, kw, c.query_heads }, h),
                 .out = try x.affine(&.{o_proj}, &.{h}, qw),
                 .norms = norms,
@@ -313,11 +394,13 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.S
             .mlx_affine => try x.affine(ffn[0..2], &ii, h),
             .fp8_block => try x.fp8(ffn[0..2], &ii, h),
             .modelopt_nvfp4 => try x.nvfp4(ffn[0..2], &ii, h),
+            .bf16 => try x.bf16Dense(ffn[0..2], &ii, h, bf16_i8),
         };
         l.down = switch (w.config.scheme) {
             .mlx_affine => try x.affine(ffn[2..], &.{h}, c.intermediate),
             .fp8_block => try x.fp8(ffn[2..], &.{h}, c.intermediate),
             .modelopt_nvfp4 => try x.nvfp4(ffn[2..], &.{h}, c.intermediate),
+            .bf16 => try x.bf16Dense(ffn[2..], &.{h}, c.intermediate, bf16_i8),
         };
     }
     return w;
@@ -325,7 +408,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.S
 
 test "the stage holds conv in's bf16 rows and the FFN's stacked codes and scales" {
     try std.testing.expect(stage_bytes >= 3 * c.hidden * c.hidden * 2);
-    try std.testing.expect(stage_bytes >= 2 * c.intermediate * c.hidden);
+    try std.testing.expect(stage_bytes >= 2 * c.intermediate * c.hidden * 2);
     try std.testing.expect(stage_bytes >= 2 * c.intermediate * c.hidden / 2 + 2 * c.intermediate * c.hidden / 16);
     try std.testing.expect(stage_bytes >= qkvg_rows * c.hidden * 2);
     try std.testing.expectEqual(@as(usize, 3088), qkvg_rows);

@@ -9,6 +9,7 @@ pub const Namespace = tensor_names.Namespace;
 pub const Module = tensor_names.Module;
 pub const moduleName = tensor_names.moduleName;
 pub const detect = tensor_names.detect;
+pub const detectAll = tensor_names.detectAll;
 pub const embedName = tensor_names.embedName;
 
 pub const Expected = struct {
@@ -34,6 +35,10 @@ fn named(a: Allocator, out: *std.ArrayList(Expected), prefix: []const u8, suffix
 fn affine(a: Allocator, out: *std.ArrayList(Expected), cfg: *const c.Config, prefix: []const u8, suffix: []const u8, n: usize, k: usize) !void {
     if (cfg.scheme == .modelopt_nvfp4) return modelopt(a, out, prefix, suffix, n, k);
     if (cfg.scheme == .fp8_block) return fp8Block(a, out, prefix, suffix, n, k);
+    if (cfg.scheme == .bf16) {
+        var name: [272]u8 = undefined;
+        return dense(a, out, try std.fmt.bufPrint(&name, "{s}{s}.weight", .{ prefix, suffix }), &.{ n, k }, .bf16);
+    }
     var buf: [256]u8 = undefined;
     const module = try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, suffix });
     const q = try cfg.width(module);
@@ -104,7 +109,8 @@ pub fn schema(a: Allocator, cfg: *const c.Config, namespace: Namespace) ![]Expec
 pub fn validate(a: Allocator, cfg: *const c.Config, header: *const st.Header) !Manifest {
     var bn: [64]u8 = undefined;
     var wn: [64]u8 = undefined;
-    const namespace = try detect(header.contains(try embedName(&bn, .bare)), header.contains(try embedName(&wn, .wrapped)));
+    var on: [64]u8 = undefined;
+    const namespace = try detectAll(header.contains(try embedName(&bn, .bare)), header.contains(try embedName(&wn, .wrapped)), header.contains(try embedName(&on, .omni)));
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const expected = try schema(arena.allocator(), cfg, namespace);
@@ -121,7 +127,11 @@ pub fn validate(a: Allocator, cfg: *const c.Config, header: *const st.Header) !M
         try names.put(arena.allocator(), e.name, {});
     }
     for (header.keys()) |name| {
-        if (std.mem.startsWith(u8, name, "model.") or std.mem.startsWith(u8, name, "language_model.")) {
+        const text_ns = if (namespace == .omni)
+            std.mem.startsWith(u8, name, "model.language_model.")
+        else
+            (std.mem.startsWith(u8, name, "model.") or std.mem.startsWith(u8, name, "language_model."));
+        if (text_ns) {
             if (!names.contains(name)) return error.UnexpectedTensor;
         }
     }

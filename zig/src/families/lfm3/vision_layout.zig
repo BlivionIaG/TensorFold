@@ -73,24 +73,39 @@ fn Loader(comptime Ref: type, comptime Source: type) type {
 }
 
 /// The tower's tensors from `source`: `find(name)`, null when absent, and `keys()`, an iterator of every name it holds.
+/// Supports both `vision_tower.` (MLX `[width, 3, 3, 1]` conv) and `model.vision_tower.` (Omni PyTorch `[width, 1, 3, 3]` conv).
 pub fn load(comptime Ref: type, gpa: std.mem.Allocator, source: anytype) !Layout(Ref).Weights {
+    return loadWithOptions(Ref, gpa, source, .auto);
+}
+
+pub const PrefixMode = enum { auto, bare, omni };
+
+pub fn loadWithOptions(comptime Ref: type, gpa: std.mem.Allocator, source: anytype, mode: PrefixMode) !Layout(Ref).Weights {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var l: Loader(Ref, @TypeOf(source)) = .{ .a = arena.allocator(), .source = source };
+    const is_omni = switch (mode) {
+        .bare => false,
+        .omni => true,
+        .auto => (try source.find("model.vision_tower.patchifier.weight")) != null and (try source.find("vision_tower.patchifier.weight")) == null,
+    };
+    const vt = if (is_omni) "model.vision_tower." else "vision_tower.";
+    const mp = if (is_omni) "model.multi_modal_projector." else "multi_modal_projector.";
+    const conv_shape: [4]usize = if (is_omni) .{ width, 1, 3, 3 } else .{ width, 3, 3, 1 };
     var out: Layout(Ref).Weights = .{
-        .patch = try l.get("vision_tower.", "patchifier.weight", &.{ width, 1536 }),
-        .norm = try l.get("vision_tower.", "embedding_norm.weight", &.{width}),
+        .patch = try l.get(vt, "patchifier.weight", &.{ width, 1536 }),
+        .norm = try l.get(vt, "embedding_norm.weight", &.{width}),
         .blocks = undefined,
-        .projector_norm = try l.get("multi_modal_projector.", "layer_norm.weight", &.{width}),
-        .projector_norm_bias = try l.get("multi_modal_projector.", "layer_norm.bias", &.{width}),
-        .linear1 = try l.get("multi_modal_projector.", "linear_1.weight", &.{ 4096, 4096 }),
-        .bias1 = try l.get("multi_modal_projector.", "linear_1.bias", &.{4096}),
-        .linear2 = try l.get("multi_modal_projector.", "linear_2.weight", &.{ 2048, 4096 }),
-        .bias2 = try l.get("multi_modal_projector.", "linear_2.bias", &.{2048}),
+        .projector_norm = try l.get(mp, "layer_norm.weight", &.{width}),
+        .projector_norm_bias = try l.get(mp, "layer_norm.bias", &.{width}),
+        .linear1 = try l.get(mp, "linear_1.weight", &.{ 4096, 4096 }),
+        .bias1 = try l.get(mp, "linear_1.bias", &.{4096}),
+        .linear2 = try l.get(mp, "linear_2.weight", &.{ 2048, 4096 }),
+        .bias2 = try l.get(mp, "linear_2.bias", &.{2048}),
     };
     for (&out.blocks, 0..) |*block, i| {
         var buf: [96]u8 = undefined;
-        const p = try std.fmt.bufPrint(&buf, "vision_tower.layers.{d}.", .{i});
+        const p = try std.fmt.bufPrint(&buf, "{s}layers.{d}.", .{ vt, i });
         block.operator_norm = try l.get(p, "operator_norm.weight", &.{width});
         block.ffn_norm = try l.get(p, "ffn_norm.weight", &.{width});
         block.gate = try l.get(p, "feed_forward.w1.weight", &.{ intermediate, width });
@@ -106,12 +121,12 @@ pub fn load(comptime Ref: type, gpa: std.mem.Allocator, source: anytype) !Layout
         } } else .{ .conv = .{
             .in = try l.get(p, "conv.in_proj.weight", &.{ 3 * width, width }),
             .out = try l.get(p, "conv.out_proj.weight", &.{ width, width }),
-            .spatial = try l.get(p, "conv.spatial_conv.weight", &.{ width, 3, 3, 1 }),
+            .spatial = try l.get(p, "conv.spatial_conv.weight", &conv_shape),
         } };
     }
     var names = l.source.keys();
     while (names.next()) |name| {
-        if (std.mem.startsWith(u8, name, "vision_tower.") or std.mem.startsWith(u8, name, "multi_modal_projector."))
+        if (std.mem.startsWith(u8, name, vt) or std.mem.startsWith(u8, name, mp))
             if (!l.seen.contains(name)) return error.UnexpectedLfm3VisionTensor;
     }
     if (l.seen.count() != tensor_count) return error.UnexpectedLfm3VisionTensor;

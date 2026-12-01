@@ -76,6 +76,7 @@ pub fn Backend(comptime F: type) type {
         }
         /// Marks a chunk taps instead of ending there (`mdl.max_taps`; LFM3 has none, sliding rings would lose them).
         const max_taps = if (@hasDecl(mdl, "max_taps")) mdl.max_taps else 0;
+        const has_vision = @hasDecl(F, "vision");
         comptime {
             std.debug.assert(max_taps <= tap_cap);
         }
@@ -100,6 +101,7 @@ pub fn Backend(comptime F: type) type {
             sampled: bool = false,
             fill: ?usize = null, // a prompt pass going a chunk at a time: where its next chunk starts
             lease: kv.Lease = .{}, // a paged slot's pages
+            images: ?cuda.DeviceBuffer = null, // encoded vision projector rows for this prompt pass
         };
 
         /// Pages a request holds: its prompt, its reply and one last verify window.
@@ -122,6 +124,7 @@ pub fn Backend(comptime F: type) type {
             pool: ?kv.Pool = null, // the pages every slot leases (attach)
             snaps: ?Pages = null, // the prompt cache's pages, allocated once inside its budget (snap_ready)
             tapped: ?struct { stream: *const Stream, cut: Cut } = null, // the chunk's tapped marks while its hooks run
+            vision: if (has_vision) ?*F.vision.Vision else void = if (has_vision) null else {},
 
             /// The device bytes `init` allocates: the token and pick rings, metas, each slot's last row and rule.
             pub fn openBytes(slots: usize) usize {
@@ -162,6 +165,7 @@ pub fn Backend(comptime F: type) type {
                 var it = x.lanes.valueIterator();
                 while (it.next()) |l| {
                     if (x.pool) |*p| p.finish(&l.lease);
+                    if (l.images) |*b| b.free();
                     l.rows.deinit(x.gpa);
                 }
                 if (x.pool) |*p| p.deinit();
@@ -291,7 +295,10 @@ pub fn Backend(comptime F: type) type {
             fn opening(x: *Liquid, s: *Stream) !*Lane {
                 const p = s.prompt();
                 if (p.len == 0) return error.EmptyPrompt;
-                if (s.images.len > 0) return F.text_only;
+                if (s.images.len > 0) {
+                    if (comptime !has_vision) return F.text_only;
+                    if (x.vision == null) return F.text_only;
+                }
                 if (!x.fitsContext(p.len, s.max_new)) return error.PastContext;
                 const got = try x.lanes.getOrPut(x.gpa, s);
                 if (!got.found_existing) {
@@ -313,15 +320,39 @@ pub fn Backend(comptime F: type) type {
                 s.cached = 0;
                 try x.m.clearSlot(try x.fenced(), l.slot);
                 l.fill = x.resumeAt(s, l, p.len);
+                if (comptime has_vision) if (s.images.len > 0) {
+                    const v = x.vision.?;
+                    try F.vision.validate(s.images, p.len, v.limits.image_tokens, v.limits.max_images);
+                    if (l.images) |*b| b.free();
+                    l.images = null;
+                    var total_img_tokens: usize = 0;
+                    for (s.images) |im| total_img_tokens += im.tokens;
+                    var buf = try cuda.DeviceBuffer.alloc(x.d, total_img_tokens * cfg.hidden * 2);
+                    errdefer buf.free();
+                    var off: usize = 0;
+                    const from = l.fill.?;
+                    for (s.images) |im| {
+                        if (@as(usize, im.at) + im.tokens > from) {
+                            try v.encode(x.s, im.pixels, im.gh, im.gw, buf.ptr + off * cfg.hidden * 2);
+                        }
+                        off += im.tokens;
+                    }
+                    l.images = buf;
+                };
                 s.fill_at.store(@intCast(l.fill.?), .monotonic);
                 return l;
+            }
+
+            fn insideImage(s: *const Stream, p: usize) bool {
+                for (s.images) |im| if (im.at < p and p < im.at + im.tokens) return true;
+                return false;
             }
 
             /// The kept state's position, restored into the slot (0: none, or not this prompt's).
             fn resumeAt(x: *Liquid, s: *Stream, l: *const Lane, len: usize) usize {
                 const saved = s.reuse.saved orelse return 0;
                 const k: *const snap.Saved = @ptrCast(@alignCast(saved));
-                if (k.at != s.reuse.at or k.at == 0 or k.at >= len) {
+                if (k.at != s.reuse.at or k.at == 0 or k.at >= len or insideImage(s, k.at)) {
                     s.reuse_failed = true;
                     return 0;
                 }
@@ -348,9 +379,34 @@ pub fn Backend(comptime F: type) type {
                 const done = end == p.len;
                 var rows: [tap_cap]usize = undefined;
                 const taps = tapRows(at, &c, s.reuse.hook != null, &rows);
-                const ch: fwd.Chain = if (comptime max_taps > 0) .{ .slot = l.slot, .p0 = at, .tokens = p[at..end], .taps = taps } else .{ .slot = l.slot, .p0 = at, .tokens = p[at..end] };
+                var ch: fwd.Chain = if (comptime max_taps > 0) .{ .slot = l.slot, .p0 = at, .tokens = p[at..end], .taps = taps } else .{ .slot = l.slot, .p0 = at, .tokens = p[at..end] };
+                var splices_buf: if (has_vision) [32]fwd.ImageSplice else [0]u8 = undefined;
+                if (comptime has_vision) if (l.images) |buf| {
+                    var n_sp: usize = 0;
+                    var im_off: usize = 0;
+                    for (s.images) |im| {
+                        const im_end = @as(usize, im.at) + im.tokens;
+                        const lo = @max(at, @as(usize, im.at));
+                        const hi = @min(end, im_end);
+                        if (lo < hi) {
+                            if (n_sp >= splices_buf.len) return error.TooManyImages;
+                            splices_buf[n_sp] = .{ .dst_row = lo - at, .src_row = im_off + (lo - im.at), .count = hi - lo };
+                            n_sp += 1;
+                        }
+                        im_off += im.tokens;
+                    }
+                    ch.image_rows = buf.ptr;
+                    ch.image_splices = splices_buf[0..n_sp];
+                };
                 try fwd.forward(x.m, x.k, try x.fenced(), &.{ch}, true, end - at - 1, @intFromBool(done));
-                if (done) try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(l.last, x.m.s.logits, cfg.vocab * 2, x.s.handle), "cuMemcpyDtoDAsync");
+                if (done) {
+                    try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(l.last, x.m.s.logits, cfg.vocab * 2, x.s.handle), "cuMemcpyDtoDAsync");
+                    if (comptime has_vision) if (l.images) |*b| {
+                        try x.s.synchronize();
+                        b.free();
+                        l.images = null;
+                    };
+                }
                 s.fill_at.store(@intCast(end), .monotonic);
                 l.fill = if (done) null else end;
                 if (done) l.len = p.len;
@@ -491,6 +547,7 @@ pub fn Backend(comptime F: type) type {
                         p.finish(&l.lease);
                         x.m.unmapPages(l.slot);
                     }
+                    if (l.images) |*b| b.free();
                     x.free[l.slot] = true;
                     l.rows.deinit(x.gpa);
                     if (x.lanes.count() == 0) x.report();
