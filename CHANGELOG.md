@@ -6,6 +6,12 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 - Metal and CUDA steering: opt-in GLP additive steering for Inkling 2 Mini on Metal at `ffn_out_pre_residual` (`--glp FILE`, `--glp-alpha`, including `--glp-alpha 0` loaded-zero bypass) and standalone DeepSeek-V4.1 paired GLPv3 reader and CUDA contract support (#5330).
 
+- HIP kernels: Inkling 2's attention at each layer's own bias extent (256 and 128 rows beside Mini's 1,024), zero-padded, with exact extent checks; for tiny-inkling2-mini (#5499, part of #4265). Thanks to @AbrahamCete.
+
+- cuda: select MT2 row-tile decode attention on 170-SM sm_120 cards too (RTX 5090) (#5733). Thanks to @jojomondag.
+
+- Hexagon: a Gemma embedding-scale kernel for Qualcomm Hexagon V75 with a host fixture test and an on-DSP contract runner (`test-hexagon-scale-host`, `hexagon-kernel-contract`); not used by serving. Thanks @tgerighty.
+
 - feat(hip): Inkling 2's routed experts under HIP-DOT-Q4, the HIP column's serial dot baseline (#4994). Thanks to @AbrahamCete.
 
 - Prompt cache: the disk tier writes a page to SSD only on its second sighting and keeps recently read SSD pages in a RAM cache that empties below a free-memory floor; stored bytes are unchanged.
