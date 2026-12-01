@@ -79,10 +79,36 @@ pub const Model = struct {
     rings: u64 = 0, // bf16 [sliding layer][K, V][slots][ring][kv_width]
     ids: []u32 = &.{}, // the tables on the host
     caps: []usize = &.{}, // positions slot s's pages cover
+    host_meta: []i32 = &.{}, // reusable host staging for ids/pos/slot/off/meta (no per-step heap alloc)
     inv: [2]u64 = .{ 0, 0 }, // fp32 [head_dim / 2]: RoPE's inverse frequencies, full then sliding
+    taps: u64 = 0, // bf16 [prompt_rows][tap_count][hidden]: optional DSpark tap capture
+    tap_ids: [4]u32 = .{ 0, 0, 0, 0 },
+    tap_count: usize = 0,
     s: Scratch = undefined,
     buffers: std.ArrayList(DeviceBuffer) = .empty,
     planned: ?usize = null, // a plan: the bytes counted, nothing allocated
+
+    pub fn prepareTaps(m: *Model, ids: []const u32) !void {
+        if (ids.len == 0 or ids.len > 4) return error.UnsupportedLfm3Taps;
+        for (ids) |id| if (id > c.layers) return error.UnsupportedLfm3Taps;
+        if (m.taps == 0) {
+            m.taps = try m.alloc(prompt_rows * 4 * c.hidden * 2);
+        }
+        m.tap_count = ids.len;
+        @memcpy(m.tap_ids[0..ids.len], ids);
+    }
+
+    pub fn clearTaps(m: *Model) void {
+        m.tap_count = 0;
+    }
+
+    pub fn tapSlot(m: *const Model, layer_idx: usize) ?usize {
+        if (m.taps == 0 or m.tap_count == 0) return null;
+        for (m.tap_ids[0..m.tap_count], 0..) |id, idx| {
+            if (id == layer_idx) return idx;
+        }
+        return null;
+    }
 
     pub fn perSlot(m: *const Model) usize {
         return m.context / kern.page;
@@ -253,14 +279,17 @@ pub const Model = struct {
         const r = prompt_rows;
         const h = c.hidden;
         const parts = round_rows * m.chunks() * c.query_heads;
+        // Pack ids, pos, slot, off, meta into one 256-aligned buffer for a single pinned H2D DMA transfer.
+        const meta_base = try m.alloc(4 * r * 4 + round_rows * 4);
+        const commit_base = try m.alloc(2 * std.mem.alignForward(usize, round_rows * 4, 256));
         m.s = .{
-            .ids = try m.alloc(r * 4),
-            .pos = try m.alloc(r * 4),
-            .slot = try m.alloc(r * 4),
-            .off = try m.alloc(r * 4),
-            .meta = try m.alloc(round_rows * 4),
-            .commit_slot = try m.alloc(round_rows * 4),
-            .commit_row = try m.alloc(round_rows * 4),
+            .ids = meta_base,
+            .pos = meta_base + r * 4,
+            .slot = meta_base + 2 * r * 4,
+            .off = meta_base + 3 * r * 4,
+            .meta = meta_base + 4 * r * 4,
+            .commit_slot = commit_base,
+            .commit_row = commit_base + std.mem.alignForward(usize, round_rows * 4, 256),
             .h = try m.alloc(r * h * 2),
             .x = try m.alloc(r * h * 2),
             .xs = try m.alloc(r * (h / 64) * 4),
@@ -280,6 +309,7 @@ pub const Model = struct {
             .logits = try m.alloc(round_rows * c.vocab * 2),
         };
         if (m.planned != null) return;
+        m.host_meta = try m.gpa.alloc(i32, 4 * r + round_rows);
         const cfg = &m.w.config;
         for ([_]c.Rotary{ cfg.full_rotary, cfg.sliding_rotary }, m.inv) |rot, p| {
             const inv = inverseFrequencies(rot);
@@ -290,6 +320,7 @@ pub const Model = struct {
     pub fn deinit(m: *Model) void {
         for (m.buffers.items) |*b| b.free();
         m.buffers.deinit(m.gpa);
+        if (m.host_meta.len > 0) m.gpa.free(m.host_meta);
         m.gpa.free(m.ids);
         m.gpa.free(m.caps);
     }

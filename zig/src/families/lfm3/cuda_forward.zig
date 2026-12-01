@@ -46,16 +46,64 @@ const Pass = struct {
         }
     }
 
-    /// h += post(block) (null: h is the embedding), x = norm(h).
-    fn norm(p: Pass, post: ?u64, w: u64) !void {
-        const x = p.m.s;
-        const tail: cuda.norms.Tail = .{ .round = round, .branch = post };
-        if (post == null) return p.k.norms.addRmsTail(p.s, x.h, null, w, x.h, x.x, null, p.rows, c.hidden, c.eps, tail);
-        try p.k.norms.addRmsTail(p.s, x.r, x.h, w, x.h, x.x, null, p.rows, c.hidden, c.eps, tail);
+    fn projectPre(p: Pass, w: wts.Proj, x: u64, out: u64, rows: usize) !void {
+        switch (w) {
+            .hi2_i8 => |wi| return p.k.denseGemmI8PreQuantized(p.s, wi.w_i8, wi.scale_f32, out, p.m.s.hi2_scratch, rows, wi.n, wi.k),
+            else => return p.project(w, x, out, rows),
+        }
     }
 
-    fn conv(p: Pass, cv: wts.Conv, index: usize) !void {
+    fn scaleAt(p: Pass) u64 {
+        return p.m.s.hi2_scratch + std.mem.alignForward(usize, p.rows * c.hidden, 256);
+    }
+
+    /// h += post(block) (null: h is the embedding), x = norm(h). Fuses INT8 quant + tap capture when W8A8 is active.
+    fn norm(p: Pass, post: ?u64, w: u64, tap_layer: ?usize, want_bf16: bool, use_i8: bool) !void {
         const x = p.m.s;
+        const m = p.m;
+        const tap_slot = if (tap_layer) |li| m.tapSlot(li) else null;
+        if (use_i8) {
+            const tap_dst: ?u64 = if (tap_slot != null) m.taps else null;
+            const tap_stride = m.tap_count * c.hidden;
+            const tap_col = if (tap_slot) |sl| sl * c.hidden else 0;
+            return p.k.addRmsQuantI8(
+                p.s,
+                if (post != null) x.r else null,
+                x.h,
+                post,
+                w,
+                if (want_bf16) x.x else null,
+                x.hi2_scratch,
+                p.scaleAt(),
+                tap_dst,
+                tap_stride,
+                tap_col,
+                p.rows,
+                c.hidden,
+                c.eps,
+            );
+        }
+        const tail: cuda.norms.Tail = .{ .round = round, .branch = post };
+        if (post == null) {
+            try p.k.norms.addRmsTail(p.s, x.h, null, w, x.h, x.x, null, p.rows, c.hidden, c.eps, tail);
+        } else {
+            try p.k.norms.addRmsTail(p.s, x.r, x.h, w, x.h, x.x, null, p.rows, c.hidden, c.eps, tail);
+        }
+        if (tap_slot) |sl| {
+            try p.k.tapCopy(p.s, x.h, m.taps, p.rows, c.hidden, m.tap_count, sl);
+        }
+    }
+
+    fn conv(p: Pass, cv: wts.Conv, index: usize, use_i8: bool) !void {
+        const x = p.m.s;
+        if (use_i8) {
+            try p.projectPre(cv.in, x.x, x.wide, p.rows);
+            const state = p.m.states + index * mdl.state_rows * c.hidden * 2;
+            const snaps = x.snaps + index * mdl.round_rows * mdl.state_rows * c.hidden * 2;
+            const snap0: usize = if (p.prompt) p.rows - 1 else 0;
+            try p.k.conv7QuantI8(p.s, x.wide, cv.weight, state, x.slot, x.off, snaps, snap0, x.hi2_scratch, mdl.slot_elems, p.rows);
+            return p.projectPre(cv.out, x.y, x.r, p.rows);
+        }
         try p.project(cv.in, x.x, x.wide, p.rows);
         const state = p.m.states + index * mdl.state_rows * c.hidden * 2;
         const snaps = x.snaps + index * mdl.round_rows * mdl.state_rows * c.hidden * 2;
@@ -65,11 +113,11 @@ const Pass = struct {
         try p.project(cv.out, x.y, x.r, p.rows);
     }
 
-    fn attention(p: Pass, a: wts.Attention, full_at: usize, sliding_at: usize) !void {
+    fn attention(p: Pass, a: wts.Attention, full_at: usize, sliding_at: usize, use_i8: bool) !void {
         const x = p.m.s;
         const m = p.m;
         const qw = c.query_heads * c.head_dim;
-        try p.project(a.qkvg, x.x, x.wide, p.rows);
+        if (use_i8) try p.projectPre(a.qkvg, x.x, x.wide, p.rows) else try p.project(a.qkvg, x.x, x.wide, p.rows);
         const ld: i64 = @intCast(a.qkvg.outputs());
         const dh: i64 = c.head_dim;
         const src: cuda.qk_rows.Src = .{ .q = x.wide, .q_ld = ld, .q_hs = dh, .k = x.wide + qw * 2, .k_ld = ld, .k_hs = dh, .v = x.wide + (qw + mdl.kv_width) * 2, .v_ld = ld, .v_hs = dh };
@@ -89,6 +137,10 @@ const Pass = struct {
             try p.project(g, x.x, x.xs, p.rows);
             gate = x.xs;
             gate_ld = c.query_heads;
+        }
+        if (use_i8) {
+            try p.k.headGateQuantI8(p.s, x.att, gate, gate_ld, x.hi2_scratch, p.rows, c.query_heads, c.head_dim);
+            return p.projectPre(a.out, x.y, x.r, p.rows);
         }
         try p.k.act.headGate(p.s, x.att, gate, gate_ld, x.y, null, p.rows, c.query_heads, c.head_dim);
         try p.project(a.out, x.y, x.r, p.rows);
@@ -140,9 +192,14 @@ const Pass = struct {
         }
     }
 
-    /// w2(bf16(silu(w1 x)) * w3 x): w1 | w3 one FP4 projection.
-    fn ffn(p: Pass, l: wts.Layer) !void {
+    /// w2(bf16(silu(w1 x)) * w3 x): w1 | w3 one projection.
+    fn ffn(p: Pass, l: wts.Layer, use_i8: bool) !void {
         const x = p.m.s;
+        if (use_i8) {
+            try p.projectPre(l.gate_up, x.x, x.wide, p.rows);
+            try p.k.siluMulQuantI8(p.s, x.wide, x.hi2_scratch, p.rows, c.intermediate);
+            return p.projectPre(l.down, x.y, x.r, p.rows);
+        }
         try p.project(l.gate_up, x.x, x.wide, p.rows);
         try p.k.siluMul(p.s, x.wide, x.y, p.rows, c.intermediate);
         try p.project(l.down, x.y, x.r, p.rows);
@@ -163,6 +220,7 @@ pub fn forward(m: *const Model, k: *const Kernels, s: Stream, chains: []const Ch
     try upload(m, s, chains, rows);
     const p: Pass = .{ .m = m, .k = k, .s = s, .chains = chains, .rows = rows, .prompt = prompt };
     const x = m.s;
+    const use_i8 = m.w.head == .hi2_i8;
     if (m.w.embed_affine) |e| {
         try k.embed.affine4(s, x.ids, e[0], e[1], e[2], x.h, rows, c.hidden);
     } else try k.embed.bf16(s, x.ids, m.w.embed, x.h, rows, c.hidden);
@@ -179,28 +237,28 @@ pub fn forward(m: *const Model, k: *const Kernels, s: Stream, chains: []const Ch
     var full_at: usize = 0;
     var sliding_at: usize = 0;
     var post: ?u64 = null; // the previous FFN's post norm: its output is added before this layer's operator norm
-    for (m.w.layers) |l| {
-        try p.norm(post, l.operator_norm);
+    for (m.w.layers, 0..) |l, i| {
+        try p.norm(post, l.operator_norm, i, l.mixer == .attention, use_i8);
         switch (l.mixer) {
             .conv => |cv| {
-                try p.conv(cv, conv_at);
+                try p.conv(cv, conv_at, use_i8);
                 conv_at += 1;
             },
             .attention => |a| {
-                try p.attention(a, full_at, sliding_at);
+                try p.attention(a, full_at, sliding_at, use_i8);
                 if (a.sliding) sliding_at += 1 else full_at += 1;
             },
         }
-        try p.norm(l.post_operator_norm, l.ffn_norm);
-        try p.ffn(l);
+        try p.norm(l.post_operator_norm, l.ffn_norm, null, false, use_i8);
+        try p.ffn(l, use_i8);
         post = l.post_ffn_norm;
     }
-    try p.norm(post, m.w.final_norm);
+    try p.norm(post, m.w.final_norm, c.layers, false, use_i8);
     try commitAll(m, k, s, chains, prompt);
     if (heads == 0) return;
     const hx = x.x + head0 * c.hidden * 2;
     switch (m.w.head) {
-        .hi2_i8 => |wi| return k.denseGemmI8(s, hx, wi.w_i8, wi.scale_f32, x.logits, x.hi2_scratch, heads, wi.n, wi.k),
+        .hi2_i8 => |wi| return k.denseGemmI8Rows(s, x.hi2_scratch + head0 * c.hidden, p.scaleAt() + head0 * 4, wi.w_i8, wi.scale_f32, x.logits, heads, wi.n, wi.k),
         .hi2_bf16 => |wb| return k.denseGemmF16(s, hx, wb.w_bf16, x.logits, heads, wb.n, wb.k),
         .q => |qw| {
             if (qw == .affine4) return affine(m, k, s, qw.affine4, hx, x.logits, heads, false);
@@ -225,8 +283,8 @@ fn affine(m: *const Model, k: *const Kernels, s: Stream, q: cuda.qlinear.Affine4
 /// Each stream's conv states (slots[i]) set to its state after snapshot row rows[i]; a row < 0 keeps them.
 pub fn commit(m: *const Model, k: *const Kernels, s: Stream, slots: []const i32, rows: []const i32) !void {
     if (slots.len != rows.len or slots.len > mdl.round_rows) return error.BadWindow;
-    try put(m, s, m.s.commit_slot, std.mem.sliceAsBytes(slots));
-    try put(m, s, m.s.commit_row, std.mem.sliceAsBytes(rows));
+    try cuda.copy_source.enqueue(m.d, m.s.commit_slot, std.mem.sliceAsBytes(slots), s);
+    try cuda.copy_source.enqueue(m.d, m.s.commit_row, std.mem.sliceAsBytes(rows), s);
     const sw = mdl.state_rows * c.hidden;
     try k.commitRows(s, m.states, m.s.snaps, m.s.commit_slot, m.s.commit_row, slots.len, mdl.conv_layers, sw, mdl.round_rows * sw, mdl.slot_elems);
 }
@@ -244,14 +302,9 @@ fn commitAll(m: *const Model, k: *const Kernels, s: Stream, chains: []const Chai
     try commit(m, k, s, slots[0..chains.len], rows[0..chains.len]);
 }
 
-fn put(m: *const Model, s: Stream, dst: u64, bytes: []const u8) !void {
-    try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(dst, bytes.ptr, bytes.len, s.handle), "cuMemcpyHtoDAsync");
-}
-
-/// Tokens, positions, slots and offsets a row, each chain's first position, staged for the launches.
+/// Tokens, positions, slots and offsets a row, each chain's first position, staged via pinned copy_source (zero heap alloc).
 fn upload(m: *const Model, s: Stream, chains: []const Chain, rows: usize) !void {
-    const ids = try m.gpa.alloc(i32, 4 * rows + chains.len);
-    defer m.gpa.free(ids);
+    const ids = m.host_meta;
     var at: usize = 0;
     for (chains, 0..) |ch, j| {
         for (ch.tokens, 0..) |t, i| {
@@ -264,8 +317,10 @@ fn upload(m: *const Model, s: Stream, chains: []const Chain, rows: usize) !void 
         at += ch.tokens.len;
     }
     const x = m.s;
-    for ([_]u64{ x.ids, x.pos, x.slot, x.off }, 0..) |dst, i| try put(m, s, dst, std.mem.sliceAsBytes(ids[i * rows ..][0..rows]));
-    try put(m, s, x.meta, std.mem.sliceAsBytes(ids[4 * rows ..]));
+    for ([_]u64{ x.ids, x.pos, x.slot, x.off }, 0..) |dst, i| {
+        try cuda.copy_source.enqueue(m.d, dst, std.mem.sliceAsBytes(ids[i * rows ..][0..rows]), s);
+    }
+    try cuda.copy_source.enqueue(m.d, x.meta, std.mem.sliceAsBytes(ids[4 * rows ..][0..chains.len]), s);
 }
 
 test "the forward's launches type-check against the shared operators" {

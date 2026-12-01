@@ -14,6 +14,14 @@ pub fn Native(comptime F: type) type {
         const snap = F.snap;
         const Pages = @import("cuda_snap.zig").Pages;
         const has_vision = @hasDecl(F, "vision");
+        const has_drafter = @hasDecl(F, "drafter");
+
+        pub const OpenedDrafter = struct {
+            drafter: lanes.drafter.Drafter,
+            ctx: *anyopaque,
+            close: *const fn (*anyopaque) void,
+            reserve: *const fn (*anyopaque, u32) anyerror!void,
+        };
 
         pub const prompt_rows: u32 = be.prompt_rows;
         /// A kept state is the caches through its position and nothing past it (no draft head reads a token on).
@@ -225,6 +233,27 @@ pub fn Native(comptime F: type) type {
         pub fn snap_drop(ptr: *anyopaque, saved: *anyopaque) void {
             lfm(ptr).dropState(@ptrCast(@alignCast(saved)));
         }
+
+        /// Open an external drafter attached to this loaded model.
+        pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []const u8, _: u8) !OpenedDrafter {
+            if (comptime !has_drafter) unreachable;
+            const own: *Owned = @ptrCast(@alignCast(p));
+            const dr_p = try F.drafter.Drafter.init(gpa, io, own.m.d, own.s, &own.w, &own.k, &own.m, own.m.context, dir);
+            return .{
+                .drafter = dr_p.drafter(),
+                .ctx = dr_p,
+                .close = closeDrafter,
+                .reserve = reserveDrafter,
+            };
+        }
+
+        fn closeDrafter(p: *anyopaque) void {
+            if (comptime !has_drafter) unreachable;
+            const dr_p: *F.drafter.Drafter = @ptrCast(@alignCast(p));
+            dr_p.deinit();
+        }
+
+        fn reserveDrafter(_: *anyopaque, _: u32) anyerror!void {}
 
         fn release(p: *anyopaque) void {
             const own: *Owned = @ptrCast(@alignCast(p));

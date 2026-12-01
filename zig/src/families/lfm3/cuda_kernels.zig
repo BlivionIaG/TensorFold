@@ -56,6 +56,22 @@ pub const Kernels = struct {
     silu_mul: Function,
     conv: Function,
     commit: Function,
+    // Fused W8A8 INT8 activation + quant & fast sm_72 GEMV/DB-GEMM kernels (lfm3)
+    add_rms_quant_i8: Function,
+    tap_copy: Function,
+    silu_mul_quant_i8: Function,
+    head_gate_quant_i8: Function,
+    conv_7_quant_i8: Function,
+    gemv_i8_m1: Function,
+    gemv_i8_m24: Function,
+    gemm_i8_m16_db: Function,
+    gemm_i8_m64_db: Function,
+    // DSpark drafter kernels (lfm3)
+    dspark_kv_write: Function,
+    dspark_attn: Function,
+    dspark_markov_score_i8: Function,
+    dspark_markov_score_bf16: Function,
+    dspark_markov_finish: Function,
     // W8A8 INT8 Tensor Core & FP16 reference dense kernels (inkling2_hi2)
     quantize_i8: Function,
     gemv_i8: Function,
@@ -72,7 +88,9 @@ pub const Kernels = struct {
     v_qk_rope: Function,
     v_attn: Function,
     v_layer_norm: Function,
+    v_layer_norm_quant_i8: Function,
     v_bias_gelu: Function,
+    v_bias_gelu_quant_i8: Function,
     v_bias_add: Function,
 
     pub fn load(ctx: *const cuda.Context) !Kernels {
@@ -106,13 +124,29 @@ pub const Kernels = struct {
         k.pattn_sm72 = try m[4].function("tf_lfm3_full_prefill_sm72");
         k.wattn_prefill_sm72 = try m[4].function("tf_lfm3_sliding_prefill_sm72");
         k.wattn_decode_sm72 = try m[4].function("tf_lfm3_sliding_decode_sm72");
+        k.add_rms_quant_i8 = try m[4].function("tf_lfm3_add_rms_quant_i8");
+        k.tap_copy = try m[4].function("tf_lfm3_tap_copy");
+        k.silu_mul_quant_i8 = try m[4].function("tf_lfm3_silu_mul_quant_i8");
+        k.head_gate_quant_i8 = try m[4].function("tf_lfm3_head_gate_quant_i8");
+        k.conv_7_quant_i8 = try m[4].function("tf_lfm3_conv_7_quant_i8");
+        k.gemv_i8_m1 = try m[4].function("tf_lfm3_gemv_i8_m1");
+        k.gemv_i8_m24 = try m[4].function("tf_lfm3_gemv_i8_m24");
+        k.gemm_i8_m16_db = try m[4].function("tf_lfm3_gemm_i8_m16_db");
+        k.gemm_i8_m64_db = try m[4].function("tf_lfm3_gemm_i8_m64_db");
+        k.dspark_kv_write = try m[4].function("tf_lfm3_dspark_kv_write");
+        k.dspark_attn = try m[4].function("tf_lfm3_dspark_attn_sm72");
+        k.dspark_markov_score_i8 = try m[4].function("tf_lfm3_dspark_markov_score_i8");
+        k.dspark_markov_score_bf16 = try m[4].function("tf_lfm3_dspark_markov_score_bf16");
+        k.dspark_markov_finish = try m[4].function("tf_lfm3_dspark_markov_finish");
         k.v_rms = try m[4].function("tf_lfm3v_rms");
         k.v_add = try m[4].function("tf_lfm3v_add");
         k.v_conv3x3 = try m[4].function("tf_lfm3v_conv3x3");
         k.v_qk_rope = try m[4].function("tf_lfm3v_qk_axial_rope");
         k.v_attn = try m[4].function("tf_lfm3v_attention");
         k.v_layer_norm = try m[4].function("tf_lfm3v_layer_norm");
+        k.v_layer_norm_quant_i8 = try m[4].function("tf_lfm3v_layer_norm_quant_i8");
         k.v_bias_gelu = try m[4].function("tf_lfm3v_bias_gelu");
+        k.v_bias_gelu_quant_i8 = try m[4].function("tf_lfm3v_bias_gelu_quant_i8");
         k.v_bias_add = try m[4].function("tf_lfm3v_bias_add");
         k.quantize_i8 = try m[5].function("tf_ink2_hi2_quantize_bf16_to_i8");
         k.gemv_i8 = try m[5].function("tf_ink2_hi2_dense_gemv_i8");
@@ -262,7 +296,7 @@ pub const Kernels = struct {
         a.add(scale);
         a.add(pt);
         a.add(@as(i64, @intCast(ps)));
-        try go(k.pattn_sm72, s, .{ c.query_heads, (rows + 3) / 4, 1 }, 128, 0, &a);
+        try go(k.pattn_sm72, s, .{ c.kv_heads, (rows + 1) / 2, 1 }, 256, 0, &a);
     }
 
     pub fn slidingPrompt(k: *const Kernels, s: Stream, q: u64, kc: u64, vc: u64, out: u64, p0: usize, rows: usize, ring_len: usize) !void {
@@ -277,7 +311,7 @@ pub const Kernels = struct {
         a.add(int(c.sliding_window));
         a.add(int(ring_len));
         a.add(scale);
-        try go(k.wattn_prefill_sm72, s, .{ c.query_heads, (rows + 3) / 4, 1 }, 128, 0, &a);
+        try go(k.wattn_prefill_sm72, s, .{ c.kv_heads, (rows + 1) / 2, 1 }, 256, 0, &a);
     }
 
     pub fn slidingDecode(k: *const Kernels, s: Stream, q: u64, kc: u64, vc: u64, out: u64, pos: u64, slot: u64, rows: usize, ring_len: usize) !void {
@@ -290,7 +324,88 @@ pub const Kernels = struct {
         a.add(int(c.sliding_window));
         a.add(int(ring_len));
         a.add(scale);
-        try go(k.wattn_decode_sm72, s, .{ rows, c.query_heads, 1 }, 128, 0, &a);
+        try go(k.wattn_decode_sm72, s, .{ rows, c.kv_heads, 1 }, 128, 0, &a);
+    }
+
+    pub fn addRmsQuantI8(
+        k: *const Kernels,
+        s: Stream,
+        r: ?u64,
+        h: ?u64,
+        post_w: ?u64,
+        norm_w: u64,
+        out_bf16: ?u64,
+        out_i8: ?u64,
+        out_scale: ?u64,
+        tap_dst: ?u64,
+        tap_stride_elems: usize,
+        tap_col_off: usize,
+        rows: usize,
+        d_width: usize,
+        eps: f32,
+    ) !void {
+        if (rows == 0) return;
+        var a: Args = .{};
+        for ([_]u64{ r orelse 0, h orelse 0, post_w orelse 0, norm_w, out_bf16 orelse 0, out_i8 orelse 0, out_scale orelse 0, tap_dst orelse 0 }) |v| a.add(v);
+        a.add(int(tap_stride_elems));
+        a.add(int(tap_col_off));
+        a.add(int(rows));
+        a.add(int(d_width));
+        a.add(eps);
+        try go(k.add_rms_quant_i8, s, .{ rows, 1, 1 }, 256, 0, &a);
+    }
+
+    pub fn tapCopy(k: *const Kernels, s: Stream, h: u64, tap_dst: u64, rows: usize, d_width: usize, n_taps: usize, slot: usize) !void {
+        if (rows == 0) return;
+        var a: Args = .{};
+        a.add(h);
+        a.add(tap_dst);
+        a.add(int(rows));
+        a.add(int(d_width));
+        a.add(int(n_taps));
+        a.add(int(slot));
+        try go(k.tap_copy, s, .{ rows, 1, 1 }, 256, 0, &a);
+    }
+
+    pub fn siluMulQuantI8(k: *const Kernels, s: Stream, gate_up: u64, scratch: u64, rows: usize, f_width: usize) !void {
+        if (rows == 0) return;
+        const out_i8 = scratch;
+        const out_scale = scratch + align256(rows * f_width);
+        var a: Args = .{};
+        for ([_]u64{ gate_up, out_i8, out_scale }) |v| a.add(v);
+        a.add(int(rows));
+        a.add(int(f_width));
+        try go(k.silu_mul_quant_i8, s, .{ rows, 1, 1 }, 256, 0, &a);
+    }
+
+    pub fn headGateQuantI8(k: *const Kernels, s: Stream, att: u64, gate: u64, gate_ld: usize, scratch: u64, rows: usize, heads: usize, head_dim: usize) !void {
+        if (rows == 0) return;
+        const out_i8 = scratch;
+        const out_scale = scratch + align256(rows * heads * head_dim);
+        var a: Args = .{};
+        a.add(att);
+        a.add(gate);
+        a.add(int(gate_ld));
+        a.add(out_i8);
+        a.add(out_scale);
+        a.add(int(rows));
+        a.add(int(heads));
+        a.add(int(head_dim));
+        try go(k.head_gate_quant_i8, s, .{ rows, 1, 1 }, 256, 0, &a);
+    }
+
+    pub fn conv7QuantI8(k: *const Kernels, s: Stream, bcx: u64, wc: u64, state: u64, slot: u64, off: u64, snap_ptr: ?u64, snap0: usize, scratch: u64, ss: usize, rows: usize) !void {
+        if (rows == 0) return;
+        const out_i8 = scratch;
+        const out_scale = scratch + align256(rows * c.hidden);
+        var a: Args = .{};
+        for ([_]u64{ bcx, wc, state, slot, off, snap_ptr orelse 0 }) |v| a.add(v);
+        a.add(int(snap0));
+        a.add(out_i8);
+        a.add(out_scale);
+        a.add(int(c.hidden));
+        a.add(@as(i64, @intCast(ss)));
+        try go(k.conv_7_quant_i8, s, .{ rows, 1, 1 }, 256, 0, &a);
     }
 
     pub fn quantizeBf16ToI8(k: *const Kernels, s: Stream, src_bf16: u64, dst_i8: u64, dst_scale: u64, rows: usize, cols: usize) !void {
@@ -305,20 +420,49 @@ pub const Kernels = struct {
         try k.quantizeBf16ToI8(s, x_bf16, scratch, scratch + align256(rows * k_dim), rows, k_dim);
     }
 
+    pub fn denseGemmI8Rows(k: *const Kernels, s: Stream, x_i8: u64, x_scale: u64, w_i8: u64, w_scale: u64, out: u64, rows: usize, n: usize, k_dim: usize) !void {
+        if (rows == 0) return;
+        if (rows == 1 and k_dim % 256 == 0 and k_dim <= 8192) {
+            var a: Args = .{};
+            for ([_]u64{ x_i8, x_scale, w_i8, w_scale, out }) |v| a.add(v);
+            a.add(int(n));
+            a.add(int(k_dim));
+            try go(k.gemv_i8_m1, s, .{ (n + 31) / 32, 1, 1 }, 256, 0, &a);
+            return;
+        }
+        if (rows >= 2 and rows <= 4 and k_dim % 16 == 0) {
+            var a: Args = .{};
+            for ([_]u64{ x_i8, x_scale, w_i8, w_scale, out }) |v| a.add(v);
+            a.add(int(rows));
+            a.add(int(n));
+            a.add(int(k_dim));
+            try go(k.gemv_i8_m24, s, .{ (n + 7) / 8, 1, 1 }, 256, 0, &a);
+            return;
+        }
+        if (rows <= 4) {
+            var a: Args = .{};
+            for ([_]u64{ x_i8, x_scale, w_i8, w_scale, out }) |v| a.add(v);
+            for ([_]c_int{ int(rows), int(n), int(k_dim), 1, 0 }) |v| a.add(v);
+            const smem: u32 = if (k_dim % 16 == 0 and rows * k_dim <= 24576) @intCast(rows * k_dim) else 0;
+            try go(k.gemv_i8, s, .{ (n + 7) / 8, 1, 1 }, 256, smem, &a);
+            return;
+        }
+        var a: Args = .{};
+        for ([_]u64{ x_i8, x_scale, w_i8, w_scale, out }) |v| a.add(v);
+        a.add(int(rows));
+        a.add(int(n));
+        a.add(int(k_dim));
+        if (rows <= 32) {
+            try go(k.gemm_i8_m16_db, s, .{ (n + 63) / 64, (rows + 15) / 16, 1 }, 128, 0, &a);
+        } else {
+            try go(k.gemm_i8_m64_db, s, .{ (n + 63) / 64, (rows + 63) / 64, 1 }, 128, 0, &a);
+        }
+    }
+
     pub fn denseGemmI8PreQuantized(k: *const Kernels, s: Stream, w_i8: u64, w_scale: u64, out: u64, scratch: u64, rows: usize, n: usize, k_dim: usize) !void {
         const x_i8 = scratch;
         const x_scale = scratch + align256(rows * k_dim);
-        var a: Args = .{};
-        for ([_]u64{ x_i8, x_scale, w_i8, w_scale, out }) |v| a.add(v);
-        for ([_]c_int{ int(rows), int(n), int(k_dim), 1, 0 }) |v| a.add(v);
-        if (rows <= 8) {
-            const smem: u32 = if (k_dim % 16 == 0 and rows * k_dim <= 24576) @intCast(rows * k_dim) else 0;
-            try go(k.gemv_i8, s, .{ (n + 7) / 8, 1, 1 }, 256, smem, &a);
-        } else if (rows <= 32) {
-            try go(k.gemm_i8_m16, s, .{ (n + 63) / 64, (rows + 15) / 16, 1 }, 128, 0, &a);
-        } else {
-            try go(k.gemm_i8_m64, s, .{ (n + 63) / 64, (rows + 63) / 64, 1 }, 128, 0, &a);
-        }
+        try k.denseGemmI8Rows(s, x_i8, x_scale, w_i8, w_scale, out, rows, n, k_dim);
     }
 
     pub fn denseGemmI8(k: *const Kernels, s: Stream, x_bf16: u64, w_i8: u64, w_scale: u64, out: u64, scratch: u64, rows: usize, n: usize, k_dim: usize) !void {
@@ -327,6 +471,19 @@ pub const Kernels = struct {
     }
 
     pub fn denseGemmF16(k: *const Kernels, s: Stream, x_bf16: u64, w_bf16: u64, out: u64, rows: usize, n: usize, k_dim: usize) !void {
+        if (rows == 0) return;
+        if (n <= 32 and k_dim % 8 == 0 and k_dim * 2 <= 32768) {
+            const step = @min(@as(usize, 8), 32768 / (k_dim * 2));
+            var at: usize = 0;
+            while (at < rows) : (at += step) {
+                const cur = @min(step, rows - at);
+                var a: Args = .{};
+                for ([_]u64{ x_bf16 + at * k_dim * 2, w_bf16, out + at * n * 2 }) |v| a.add(v);
+                for ([_]c_int{ int(cur), int(n), int(k_dim), 1, 0 }) |v| a.add(v);
+                try go(k.router_bf16, s, .{ (n + 3) / 4, 1, 1 }, 128, @intCast(cur * k_dim * 2), &a);
+            }
+            return;
+        }
         var a: Args = .{};
         for ([_]u64{ x_bf16, w_bf16, out }) |v| a.add(v);
         for ([_]c_int{ int(rows), int(n), int(k_dim), 1, 0 }) |v| a.add(v);
@@ -341,6 +498,121 @@ pub const Kernels = struct {
         } else {
             try go(k.gemm_f16_m64, s, .{ (n + 63) / 64, (rows + 63) / 64, 1 }, 128, 0, &a);
         }
+    }
+
+    pub fn dsparkKvWrite(k: *const Kernels, s: Stream, kv_in: u64, kc: u64, vc: u64, start_pos: usize, rows: usize, ring_len: usize) !void {
+        if (rows == 0) return;
+        var a: Args = .{};
+        for ([_]u64{ kv_in, kc, vc }) |v| a.add(v);
+        a.add(int(start_pos));
+        a.add(int(rows));
+        a.add(int(ring_len));
+        try go(k.dspark_kv_write, s, .{ rows, 1, 1 }, 64, 0, &a);
+    }
+
+    pub fn dsparkAttn(
+        k: *const Kernels,
+        s: Stream,
+        q: u64,
+        kc_base: u64,
+        vc_base: u64,
+        k_blk: u64,
+        v_blk: u64,
+        out: u64,
+        blk_kv_stride: usize,
+        anchor_pos: usize,
+        block_size: usize,
+        win: usize,
+        ring_len: usize,
+        is_causal: bool,
+    ) !void {
+        var a: Args = .{};
+        for ([_]u64{ q, kc_base, vc_base, k_blk, v_blk, out }) |v| a.add(v);
+        a.add(int(blk_kv_stride));
+        a.add(int(anchor_pos));
+        a.add(int(block_size));
+        a.add(int(win));
+        a.add(int(ring_len));
+        a.add(@as(c_int, @intFromBool(is_causal)));
+        a.add(scale);
+        try go(k.dspark_attn, s, .{ c.kv_heads, block_size, 1 }, 128, 0, &a);
+    }
+
+    pub fn dsparkMarkovScoreI8(
+        k: *const Kernels,
+        s: Stream,
+        base_logits: u64,
+        w2_i8: u64,
+        w2_scale: u64,
+        w1_bf16: u64,
+        walk_ids: u64,
+        step: usize,
+        vocab: usize,
+        rank: usize,
+        part_val: u64,
+        part_id: u64,
+    ) !void {
+        var a: Args = .{};
+        for ([_]u64{ base_logits, w2_i8, w2_scale, w1_bf16, walk_ids }) |v| a.add(v);
+        a.add(int(step));
+        a.add(int(vocab));
+        a.add(int(rank));
+        a.add(part_val);
+        a.add(part_id);
+        try go(k.dspark_markov_score_i8, s, .{ 128, 1, 1 }, 256, 0, &a);
+    }
+
+    pub fn dsparkMarkovScoreBf16(
+        k: *const Kernels,
+        s: Stream,
+        base_logits: u64,
+        w2_bf16: u64,
+        w1_bf16: u64,
+        walk_ids: u64,
+        step: usize,
+        vocab: usize,
+        rank: usize,
+        part_val: u64,
+        part_id: u64,
+    ) !void {
+        var a: Args = .{};
+        for ([_]u64{ base_logits, w2_bf16, w1_bf16, walk_ids }) |v| a.add(v);
+        a.add(int(step));
+        a.add(int(vocab));
+        a.add(int(rank));
+        a.add(part_val);
+        a.add(part_id);
+        try go(k.dspark_markov_score_bf16, s, .{ 128, 1, 1 }, 256, 0, &a);
+    }
+
+    pub fn dsparkMarkovFinish(
+        k: *const Kernels,
+        s: Stream,
+        part_val: u64,
+        part_id: u64,
+        n_parts: usize,
+        d2t: u64,
+        h_out_row: u64,
+        w1_bf16: u64,
+        conf_w: u64,
+        conf_b: f32,
+        walk_ids: u64,
+        out_probs: ?u64,
+        step: usize,
+        hidden: usize,
+        rank: usize,
+    ) !void {
+        var a: Args = .{};
+        for ([_]u64{ part_val, part_id }) |v| a.add(v);
+        a.add(int(n_parts));
+        for ([_]u64{ d2t, h_out_row, w1_bf16, conf_w }) |v| a.add(v);
+        a.add(conf_b);
+        a.add(walk_ids);
+        a.add(out_probs orelse 0);
+        a.add(int(step));
+        a.add(int(hidden));
+        a.add(int(rank));
+        try go(k.dspark_markov_finish, s, .{ 1, 1, 1 }, 128, 0, &a);
     }
 
     pub fn visionRms(k: *const Kernels, s: Stream, x: u64, w: u64, y: u64, rows: usize) !void {
@@ -377,7 +649,7 @@ pub const Kernels = struct {
         var a: Args = .{};
         for ([_]u64{ q, k_buf, v_buf, y }) |v| a.add(v);
         a.add(patches);
-        try go(k.v_attn, s, .{ 16, (@as(usize, patches) + 3) / 4, 1 }, 128, 0, &a);
+        try go(k.v_attn, s, .{ 8, (@as(usize, patches) + 3) / 4, 1 }, 256, 0, &a);
     }
 
     pub fn visionLayerNorm(k: *const Kernels, s: Stream, x: u64, w: u64, b: u64, y: u64, rows: usize) !void {
@@ -387,6 +659,15 @@ pub const Kernels = struct {
         try go(k.v_layer_norm, s, .{ rows, 1, 1 }, 256, 0, &a);
     }
 
+    pub fn visionLayerNormQuantI8(k: *const Kernels, s: Stream, x: u64, w: u64, b: u64, scratch: u64, rows: usize) !void {
+        const out_i8 = scratch;
+        const out_scale = scratch + align256(rows * 1024);
+        var a: Args = .{};
+        for ([_]u64{ x, w, b, out_i8, out_scale }) |v| a.add(v);
+        a.add(int(rows));
+        try go(k.v_layer_norm_quant_i8, s, .{ rows, 1, 1 }, 256, 0, &a);
+    }
+
     pub fn visionBiasGelu(k: *const Kernels, s: Stream, x: u64, b: u64, rows: usize, cols: usize) !void {
         var a: Args = .{};
         a.add(x);
@@ -394,6 +675,16 @@ pub const Kernels = struct {
         a.add(int(rows));
         a.add(int(cols));
         try go(k.v_bias_gelu, s, .{ (rows * cols + 255) / 256, 1, 1 }, 256, 0, &a);
+    }
+
+    pub fn visionBiasGeluQuantI8(k: *const Kernels, s: Stream, x: u64, b: u64, scratch: u64, rows: usize, cols: usize) !void {
+        const out_i8 = scratch;
+        const out_scale = scratch + align256(rows * cols);
+        var a: Args = .{};
+        for ([_]u64{ x, b, out_i8, out_scale }) |v| a.add(v);
+        a.add(int(rows));
+        a.add(int(cols));
+        try go(k.v_bias_gelu_quant_i8, s, .{ rows, 1, 1 }, 256, 0, &a);
     }
 
     pub fn visionBiasAdd(k: *const Kernels, s: Stream, x: u64, b: u64, rows: usize, cols: usize) !void {

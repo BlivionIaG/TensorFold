@@ -11,16 +11,18 @@ const N = liquid.native.Native(struct {
     pub const be = @import("cuda_backend.zig");
     pub const snap = @import("cuda_snap.zig");
     pub const vision = @import("cuda_vision.zig");
+    pub const drafter = @import("cuda_dspark.zig");
     pub const pages_env = "TENSORFOLD_LFM3_KV_PAGES";
     pub fn check(_: anytype) !void {} // the admission already fixed the layer schedule
 });
 
 pub const model_type = "lfm3";
-pub const cuda_also_model_types: []const []const u8 = &.{"lfm3_omni"};
+pub const cuda_also_model_types: []const []const u8 = &.{ "lfm3_omni", "lfm3_vl" };
 pub const formats: []const []const u8 = &.{ "mlx-q4g64", "modelopt-nvfp4", "fp8-block128", "bf16" };
 pub const default_context: i64 = 32768;
 pub const default_image_tokens: u32 = @import("cuda_vision.zig").default_budget;
 pub const vision = @import("cuda_vision.zig");
+pub const takes_drafter = true;
 pub const max_segments: u32 = 1;
 pub const explains_open = true;
 pub const prompt_rows = N.prompt_rows;
@@ -30,6 +32,7 @@ pub const Room = N.Room;
 pub const Options = N.Options;
 pub const Loaded = N.Loaded;
 pub const open = N.open;
+pub const openDrafter = N.openDrafter;
 pub const attach = N.attach;
 pub const fits = N.fits;
 pub const snap_bytes = N.snap_bytes;
@@ -55,6 +58,8 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.CapturedKernels => "LFM3 runs on the engine's own kernels: unset TENSORFOLD_CUDA_KERNELS",
         error.UnsupportedLfm3Quantization => "LFM3 on CUDA reads the text exports at MLX 4 bits in groups of 64, ModelOpt NVFP4 and block FP8: its 6- and 8-bit MLX exports and LFM3-VL are not loaded yet",
         error.UnsupportedLfm3Config, error.UnsupportedLfm3Geometry, error.UnsupportedLfm3LayerSchedule, error.UnsupportedLfm3Rotary, error.UnsupportedLfm3Context, error.BadLfm3Config => "this lfm3 checkpoint's config is not LFM3-1.7B's, which this engine serves",
+        error.BadLfm3DSparkConfig, error.UnsupportedLfm3DSpark => "this --drafter checkpoint is not a compatible LFM3 DSpark drafter",
+        error.UnsupportedLfm3Taps, error.UnpreparedLfm3Taps, error.Lfm3TapsNotHeld => "LFM3 DSpark hidden-state tap capture did not match the drafter's expected layers or rows",
         error.ParallelPastRound => std.fmt.comptimePrint("--parallel: LFM3 on CUDA holds at most {d} streams (a round's rows): serve --parallel {d} or fewer, or auto", .{ be.round_rows, be.round_rows }),
         error.ParallelPastMemory => "--parallel: the CUDA memory budget fits fewer LFM3 streams than asked (each stream's caches are allocated at load): lower --parallel or --context, serve --parallel auto, or adjust TENSORFOLD_MEMORY_RESERVE_GIB / TENSORFOLD_CUDA_MEMORY_LIMIT_GB",
         error.NoStreamFits => "the CUDA memory budget fits no LFM3 stream after the weights: lower --context, free device memory, or adjust TENSORFOLD_MEMORY_RESERVE_GIB / TENSORFOLD_CUDA_MEMORY_LIMIT_GB",
@@ -63,7 +68,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
 }
 
 test "every refusal of its own is worded, the rest left to the server" {
-    for ([_]anyerror{ error.PastContext, error.NoFreeSlot, error.NoDraftHead, error.Lfm3TextOnly, error.StructuresUnsupported, error.NonFiniteLogits, error.CapturedKernels, error.UnsupportedLfm3Quantization, error.UnsupportedLfm3Geometry, error.ParallelPastRound, error.ParallelPastMemory, error.NoStreamFits }) |e| {
+    for ([_]anyerror{ error.PastContext, error.NoFreeSlot, error.NoDraftHead, error.Lfm3TextOnly, error.StructuresUnsupported, error.NonFiniteLogits, error.CapturedKernels, error.UnsupportedLfm3Quantization, error.UnsupportedLfm3Geometry, error.BadLfm3DSparkConfig, error.UnsupportedLfm3DSpark, error.UnsupportedLfm3Taps, error.UnpreparedLfm3Taps, error.Lfm3TapsNotHeld, error.ParallelPastRound, error.ParallelPastMemory, error.NoStreamFits }) |e| {
         try std.testing.expect(explain(null, e) != null);
     }
     try std.testing.expect(explain(null, error.OutOfMemory) == null);

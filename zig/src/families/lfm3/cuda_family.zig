@@ -8,6 +8,7 @@ pub const forward = @import("cuda_forward.zig");
 pub const backend = @import("cuda_backend.zig");
 pub const native = @import("cuda_native.zig");
 pub const snap = @import("cuda_snap.zig");
+pub const dspark = @import("cuda_dspark.zig");
 
 test {
     _ = config;
@@ -19,5 +20,6 @@ test {
     _ = backend;
     _ = native;
     _ = snap;
+    _ = dspark;
     _ = @import("config_test.zig");
 }

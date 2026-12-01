@@ -470,7 +470,7 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Config {
         return .{ .arena = arena, .kind = kind, .context = context, .scheme = .modelopt_nvfp4, .quant = .{ .global = nvfp4_width } };
     if (root.get("quantization") == null) if (root.get("quantization_config")) |qc| if (try compressed(qc, kind))
         return .{ .arena = arena, .kind = kind, .context = context, .scheme = .fp8_block, .quant = .{ .global = fp8_width } };
-    if (is_omni and root.get("quantization") == null and root.get("quantization_config") == null) {
+    if (root.get("quantization") == null and root.get("quantization_config") == null) {
         return .{ .arena = arena, .kind = kind, .context = context, .scheme = .bf16, .quant = .{ .global = bf16_width } };
     }
     const q = try quantization(a, root.get("quantization") orelse root.get("quantization_config") orelse

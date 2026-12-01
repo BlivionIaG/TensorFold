@@ -77,6 +77,7 @@ pub fn Backend(comptime F: type) type {
         /// Marks a chunk taps instead of ending there (`mdl.max_taps`; LFM3 has none, sliding rings would lose them).
         const max_taps = if (@hasDecl(mdl, "max_taps")) mdl.max_taps else 0;
         const has_vision = @hasDecl(F, "vision");
+        const has_drafter = @hasDecl(F, "drafter");
         comptime {
             std.debug.assert(max_taps <= tap_cap);
         }
@@ -102,6 +103,10 @@ pub fn Backend(comptime F: type) type {
             fill: ?usize = null, // a prompt pass going a chunk at a time: where its next chunk starts
             lease: kv.Lease = .{}, // a paged slot's pages
             images: ?cuda.DeviceBuffer = null, // encoded vision projector rows for this prompt pass
+            tap_base: u64 = 0, // first prompt/verify position recorded in Model.taps
+            tap_row0: usize = 0, // first row in Model.taps
+            tap_rows: usize = 0, // row count recorded in Model.taps
+            tap_gen: u64 = 0, // forward generation stamped on Model.taps
         };
 
         /// Pages a request holds: its prompt, its reply and one last verify window.
@@ -121,6 +126,7 @@ pub fn Backend(comptime F: type) type {
             meta: cuda.DeviceBuffer, // a draw's first position minus one, a window each
             slot_bufs: []cuda.DeviceBuffer, // a slot's last-row logits, then its rule: two a slot
             next: u64 = 0,
+            tap_gen: u64 = 0,
             pool: ?kv.Pool = null, // the pages every slot leases (attach)
             snaps: ?Pages = null, // the prompt cache's pages, allocated once inside its budget (snap_ready)
             tapped: ?struct { stream: *const Stream, cut: Cut } = null, // the chunk's tapped marks while its hooks run
@@ -184,7 +190,10 @@ pub fn Backend(comptime F: type) type {
                 return .{ .ptr = x, .vtable = &vtable };
             }
 
-            const vtable: be.Backend.VTable = .{ .prefill = prefill, .prefill_step = prefillStep, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true };
+            const vtable: be.Backend.VTable = if (has_drafter)
+                .{ .prefill = prefill, .prefill_step = prefillStep, .prefill_features = prefillFeatures, .prepare_features = prepareFeatures, .features = featuresFn, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true }
+            else
+                .{ .prefill = prefill, .prefill_step = prefillStep, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true };
 
             /// The round loop's facts: no draft head; host copies verified in windows up to 16 rows, one forward.
             pub fn facts(x: *const Liquid) lanes.Model {
@@ -399,6 +408,13 @@ pub fn Backend(comptime F: type) type {
                     ch.image_splices = splices_buf[0..n_sp];
                 };
                 try fwd.forward(x.m, x.k, try x.fenced(), &.{ch}, true, end - at - 1, @intFromBool(done));
+                if (comptime has_drafter) {
+                    x.tap_gen += 1;
+                    l.tap_base = at;
+                    l.tap_row0 = 0;
+                    l.tap_rows = end - at;
+                    l.tap_gen = x.tap_gen;
+                }
                 if (done) {
                     try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(l.last, x.m.s.logits, cfg.vocab * 2, x.s.handle), "cuMemcpyDtoDAsync");
                     if (comptime has_vision) if (l.images) |*b| {
@@ -436,6 +452,50 @@ pub fn Backend(comptime F: type) type {
                 return x.chunk(s, l);
             }
 
+            fn prepareFeatures(ptr: *anyopaque, taps: []const u32) anyerror!void {
+                if (comptime !has_drafter) unreachable;
+                try self(ptr).m.prepareTaps(taps);
+            }
+
+            fn featuresOf(x: *const Liquid, l: *const Lane, taps: []const u32, start: u64, count: u32) !be.Features {
+                if (comptime !has_drafter) unreachable;
+                if (x.m.taps == 0 or x.m.tap_count == 0 or x.m.tap_count != taps.len or
+                    !std.mem.eql(u32, taps, x.m.tap_ids[0..x.m.tap_count])) return error.UnpreparedLfm3Taps;
+                if (count == 0 or l.tap_gen != x.tap_gen or x.tap_gen == 0 or
+                    start < l.tap_base or start + count > l.tap_base + l.tap_rows) return error.Lfm3TapsNotHeld;
+                const width = x.m.tap_count * cfg.hidden * 2;
+                const row_off = l.tap_row0 + @as(usize, @intCast(start - l.tap_base));
+                return .{
+                    .buffer = x.m.taps,
+                    .offset = row_off * width,
+                    .rows = count,
+                    .row_bytes = @intCast(width),
+                    .space = .device,
+                    .dtype = .bf16,
+                };
+            }
+
+            fn featuresFn(ptr: *anyopaque, s: *Stream, taps: []const u32, start: u64, count: u32) anyerror!be.Features {
+                if (comptime !has_drafter) unreachable;
+                const x = self(ptr);
+                const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
+                return x.featuresOf(l, taps, start, count);
+            }
+
+            fn prefillFeatures(ptr: *anyopaque, s: *Stream, taps: []const u32, sink: be.FeatureSink) anyerror!void {
+                if (comptime !has_drafter) unreachable;
+                const x = self(ptr);
+                if (x.m.taps == 0 or x.m.tap_count == 0 or x.m.tap_count != taps.len or
+                    !std.mem.eql(u32, taps, x.m.tap_ids[0..x.m.tap_count])) return error.UnpreparedLfm3Taps;
+                const l = try x.opening(s);
+                errdefer x.dropLane(s);
+                while (true) {
+                    const done = try x.chunk(s, l);
+                    try sink.take(sink.ptr, s, try x.featuresOf(l, taps, l.tap_base, @intCast(l.tap_rows)), l.tap_base);
+                    if (done) return;
+                }
+            }
+
             fn handle(x: *Liquid) usize {
                 const h = x.next;
                 x.next += 1;
@@ -464,6 +524,13 @@ pub fn Backend(comptime F: type) type {
                 const t = try x.value(feed);
                 if (position != l.len + 1) return error.PositionMismatch;
                 try fwd.forward(x.m, x.k, try x.fenced(), &.{.{ .slot = l.slot, .p0 = l.len, .tokens = &.{t} }}, false, 0, 1);
+                if (comptime has_drafter) {
+                    x.tap_gen += 1;
+                    l.tap_base = l.len;
+                    l.tap_row0 = 0;
+                    l.tap_rows = 1;
+                    l.tap_gen = x.tap_gen;
+                }
                 l.len += 1;
                 const h = x.next;
                 try x.drawRows(l, x.m.s.logits, 0, 1, position, x.handle(), 0);
@@ -500,6 +567,7 @@ pub fn Backend(comptime F: type) type {
                 }
                 if (total > round_rows) return error.RoundTooWide;
                 try fwd.forward(x.m, x.k, try x.fenced(), chains, false, 0, total);
+                if (comptime has_drafter) x.tap_gen += 1;
                 var at: usize = 0;
                 for (windows, 0..) |w, i| {
                     const l = x.lanes.getPtr(w.stream).?;
@@ -515,6 +583,12 @@ pub fn Backend(comptime F: type) type {
                     @memcpy(o.sampled[0..n], got[at..][0..n]);
                     @memcpy(o.drafts[0 .. n - 1], l.rows.items[1..]);
                     l.len = l.base + n; // a chain keeps every row unless rolled back
+                    if (comptime has_drafter) {
+                        l.tap_base = l.base;
+                        l.tap_row0 = l.row0;
+                        l.tap_rows = n;
+                        l.tap_gen = x.tap_gen;
+                    }
                     at += n;
                 }
             }

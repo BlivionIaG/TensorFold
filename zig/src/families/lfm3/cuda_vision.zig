@@ -353,17 +353,21 @@ pub const Vision = struct {
 
         try v.project(s, v.patches, v.patch_w, v.r, patches_n);
         try v.k.visionRms(s, v.r, v.norm_w, v.h, patches_n);
+        const use_i8 = v.mode == .int8;
+        const scale_p = v.hi2_scratch + align256(patches_n * layout.width);
         for (v.blocks) |blk| {
-            try v.k.visionRms(s, v.h, blk.operator_norm, v.x, patches_n);
+            if (use_i8) {
+                try v.k.addRmsQuantI8(s, null, v.h, null, blk.operator_norm, null, v.hi2_scratch, scale_p, null, 0, 0, patches_n, layout.width, 1e-5);
+            } else {
+                try v.k.visionRms(s, v.h, blk.operator_norm, v.x, patches_n);
+            }
             switch (blk.mixer) {
                 .conv => |cv| {
-                    try v.project(s, v.x, cv.in, v.bcx, patches_n);
+                    try v.projectPre(s, v.x, cv.in, v.bcx, patches_n);
                     try v.k.visionConv3x3(s, v.bcx, cv.spatial, v.y, gh, gw, patches_n);
                     try v.project(s, v.y, cv.out, v.r, patches_n);
                 },
                 .attention => |a| {
-                    // Quantize normalized hidden states once and reuse across Q, K, V projections!
-                    if (a.q == .i8) try v.k.quantizeAct(s, v.x, v.hi2_scratch, patches_n, layout.width);
                     try v.projectPre(s, v.x, a.q, v.q, patches_n);
                     try v.projectPre(s, v.x, a.k, v.k_buf, patches_n);
                     try v.projectPre(s, v.x, a.v, v.v_buf, patches_n);
@@ -372,17 +376,30 @@ pub const Vision = struct {
                     try v.project(s, v.y, a.out, v.r, patches_n);
                 },
             }
-            try v.k.visionAdd(s, v.r, v.h, patches_n * layout.width);
-            try v.k.visionRms(s, v.h, blk.ffn_norm, v.x, patches_n);
-            try v.project(s, v.x, blk.gate_up, v.gate_up, patches_n);
-            try v.k.siluMul(s, v.gate_up, v.act, patches_n, layout.intermediate);
-            try v.project(s, v.act, blk.down, v.r, patches_n);
-            try v.k.visionAdd(s, v.r, v.h, patches_n * layout.width);
+            if (use_i8) {
+                try v.k.addRmsQuantI8(s, v.r, v.h, null, blk.ffn_norm, null, v.hi2_scratch, scale_p, null, 0, 0, patches_n, layout.width, 1e-5);
+                try v.projectPre(s, v.x, blk.gate_up, v.gate_up, patches_n);
+                try v.k.siluMulQuantI8(s, v.gate_up, v.hi2_scratch, patches_n, layout.intermediate);
+                try v.projectPre(s, v.act, blk.down, v.r, patches_n);
+                try v.k.visionAdd(s, v.r, v.h, patches_n * layout.width);
+            } else {
+                try v.k.visionAdd(s, v.r, v.h, patches_n * layout.width);
+                try v.k.visionRms(s, v.h, blk.ffn_norm, v.x, patches_n);
+                try v.project(s, v.x, blk.gate_up, v.gate_up, patches_n);
+                try v.k.siluMul(s, v.gate_up, v.act, patches_n, layout.intermediate);
+                try v.project(s, v.act, blk.down, v.r, patches_n);
+                try v.k.visionAdd(s, v.r, v.h, patches_n * layout.width);
+            }
         }
         try v.k.visionLayerNorm(s, v.h, v.projector_norm, v.projector_norm_bias, v.x, patches_n);
         try v.project(s, v.x, v.linear1, v.projected, tokens);
-        try v.k.visionBiasGelu(s, v.projected, v.bias1, tokens, 4096);
-        try v.project(s, v.projected, v.linear2, out, tokens);
+        if (use_i8) {
+            try v.k.visionBiasGeluQuantI8(s, v.projected, v.bias1, v.hi2_scratch, tokens, 4096);
+            try v.projectPre(s, v.projected, v.linear2, out, tokens);
+        } else {
+            try v.k.visionBiasGelu(s, v.projected, v.bias1, tokens, 4096);
+            try v.project(s, v.projected, v.linear2, out, tokens);
+        }
         try v.k.visionBiasAdd(s, out, v.bias2, tokens, 2048);
         try s.synchronize(); // ensures v.host_bf16 is free before any subsequent image call
     }
