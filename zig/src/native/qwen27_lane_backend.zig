@@ -54,6 +54,7 @@ pub fn queueFn(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, position: u64) 
     try b.settle();
     slots.promoteDue(b);
     const slot = try b.slotFor(s);
+    @import("qwen27_steer_served.zig").syncSlots(b.runner, &b.owners);
     const token = try b.value(feed);
     const before = b.runner.gpu_seconds;
     if (b.drafter(slot)) |d| try d.advance(token) else {
@@ -109,6 +110,7 @@ pub fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified)
     if (windows.len > 1) b.dropTree();
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
+    @import("qwen27_steer_served.zig").syncSlots(r, &b.owners);
     b.round = try Round.init(b.gpa, inputs[0..windows.len], @intCast(r.model.config.conv_kernel), r.slots, @intCast(r.model.config.vocab));
     b.count = windows.len;
     errdefer b.dropRound();

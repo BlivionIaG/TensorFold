@@ -54,6 +54,8 @@ pub const Input = struct {
     prompt_logprobs: ?u8 = null,
     /// The prompt cache's salt (cache_salt.zig): a hash, 0 for none; states kept under one salt serve only that salt.
     cache_salt: u64 = 0,
+    /// Optional per-request control-vector strength overriding the server default (null: server default).
+    glp_alpha: ?f32 = null,
     /// ``echo: true`` on ``/v1/completions``: the reply's text and legacy logprobs start with the prompt's own.
     echo: bool = false,
     /// ``echo`` with ``max_tokens: 0``: the engine draws one token the reply drops, so the reply is the prompt alone.
@@ -328,7 +330,12 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
             request.memory_strip = @intCast(srv.empty_system_prefix.len);
         }
     }
-    const salt = if (input.cache_salt != 0) input.cache_salt else cx.cache_salt;
+    var salt = if (input.cache_salt != 0) input.cache_salt else cx.cache_salt;
+    request.glp_alpha = input.glp_alpha;
+    if (srv.config.glp_policy) |pol| if (pol.allow_request_alpha and srv.info.cache_salt) {
+        const eff = input.glp_alpha orelse pol.default_alpha;
+        if (eff != pol.default_alpha) salt = @import("cache_salt.zig").withGlp(&srv.tool_ids, salt, &pol.file_sha256, eff);
+    };
     if (salt != 0) request.cache_key = try @import("cache_salt.zig").key(srv, cx, request.cacheKey(), salt);
     request.salted = salt != 0;
     request.cache_salt = salt;

@@ -36,6 +36,16 @@ the existing policy key is unchanged.
 
 A file the server cannot apply is refused and the server does not start.
 
+### Per-request strength
+
+By default the server applies one startup strength across all requests. Pass
+`--glp-allow-request-alpha` alongside `--glp` to let requests override that
+strength via the top-level `glp_alpha` field (`0` disables steering for that
+request while sharing the unsteered prompt cache; nonzero values up to
+`--glp-alpha-max` isolate their prompt-cache entries by vector digest and
+strength). When `--glp-allow-request-alpha` is enabled, `--glp-alpha 0` arms
+the vector idle until a request passes a finite `glp_alpha` in `(0, alpha_max]`.
+
 ## Bringing a vector
 
 The repository carries none, and this page names none to download. A vector is

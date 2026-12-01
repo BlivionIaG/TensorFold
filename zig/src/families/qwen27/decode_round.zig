@@ -59,6 +59,8 @@ pub const Runner = struct {
     linear_index: []u32,
     attention_index: []u32,
     offsets: []u32,
+    /// Per-slot control-vector strength applied to rows from each slot in verifyImpl.
+    slot_alpha: [attn.planning.max_streams]f32 = @splat(0),
     owned: std.ArrayList(mtl.Buffer),
     taps: Taps,
     slots: u32,
@@ -199,7 +201,7 @@ pub const Runner = struct {
         errdefer a.free(offsets);
         @memset(offsets, 0);
         const taps = try Taps.init(m.device, m.frame.capacity, @intCast(m.config.hidden));
-        return .{ .allocator = a, .model = m, .geometry = geometry, .gdn = pool, .attention = attention, .scratch = scratch, .bindings = bindings, .caches = caches, .linear_index = linear_index, .attention_index = attention_index, .offsets = offsets, .owned = owned, .taps = taps, .slots = slots, .ready = ready, .capacity = capacity, .kv = kv, .kv_step = kv_step };
+        return .{ .allocator = a, .model = m, .geometry = geometry, .gdn = pool, .attention = attention, .scratch = scratch, .bindings = bindings, .caches = caches, .linear_index = linear_index, .attention_index = attention_index, .offsets = offsets, .slot_alpha = @splat(if (m.steer) |p| p.alpha else 0), .owned = owned, .taps = taps, .slots = slots, .ready = ready, .capacity = capacity, .kv = kv, .kv_step = kv_step };
     }
 
     pub const cover = slot_pages.cover;
@@ -351,6 +353,7 @@ pub const Runner = struct {
         defer r.tail_from = null;
         if (r.tail_from) |t0| r.model.frame.setTail(t0, @intCast(round.ids.len));
         const keys = @import("prompt_tail.zig").keysOnly(tail_facts);
+        if (r.model.steer) |plan| plan.prepareRows(round.slots, round.windows, round.firsts, round.ids.len, &r.slot_alpha);
         var stages = forward.Stages{ .model = r.model, .rows = @intCast(round.ids.len), .hooks = .{ .ptr = r, .gdn = gdnForward, .attention = attentionForward, .tap = if (r.capture_taps) tap else null, .keys = if (keys) prompt_tail.keysForward else null }, .head = head, .tail = r.tail, .images = placed.images, .reduce = r.reduce, .picks = r.picks, .tail_from = r.tail_from };
         r.last_gpu_seconds = @import("core").segments.runCommitting(r.model.device, &.{r.passQueue(round.ids.len)}, r.model.config.layers, .concurrent, &stages, commit_every) catch |err| {
             r.failed = true;

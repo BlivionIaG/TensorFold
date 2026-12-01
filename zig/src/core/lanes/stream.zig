@@ -152,6 +152,7 @@ pub const Spec = struct {
     audios: []const Audio = &.{}, // in prompt order; the backend's audio encoder fills their rows
     key: []const u32 = &.{},
     cache_salt: ?u64 = null, // effective cache key and its exact optional salt
+    glp_alpha: ?f32 = null, // optional per-request control-vector strength overriding server default
     memory_active: bool = false, // Folded Memory Weights v3 state injected as virtual prefix
 };
 pub const Stream = struct {
@@ -202,6 +203,7 @@ pub const Stream = struct {
     audios: []const Audio = &.{},
     key: []const u32 = &.{},
     cache_salt: ?u64 = null,
+    glp_alpha: ?f32 = null,
     cached: u32 = 0, // prompt tokens the backend restored from `reuse` (its prompt pass started there)
     fill_at: std.atomic.Value(u32) = .init(0), // prompt tokens the pass has prefilled; the engine thread writes
     reuse_failed: bool = false, // the backend's restore of `reuse` failed: it prefilled from 0
@@ -297,6 +299,7 @@ pub const Stream = struct {
             .audios = spec.audios,
             .key = spec.key,
             .cache_salt = spec.cache_salt,
+            .glp_alpha = spec.glp_alpha,
             .memory_active = spec.memory_active,
         };
         // under a grammar a forced close ends at the think end: the grammar takes the reply from the next token

@@ -118,6 +118,7 @@ pub fn open(h: *LaneHost, job: *Job) bool {
         .audios = r.audios,
         .key = if (memory_active) &.{} else r.cache_key,
         .cache_salt = r.cacheSalt(),
+        .glp_alpha = r.glp_alpha,
         .memory_active = memory_active,
     }) catch {
         freeProposer(h, job);

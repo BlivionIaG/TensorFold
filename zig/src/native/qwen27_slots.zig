@@ -7,6 +7,7 @@ const lanes = tf.lanes;
 const lb = @import("qwen27_lanes.zig");
 const images = @import("qwen27_images.zig");
 const resume_rules = @import("qwen27_resume.zig");
+const steer_served = @import("qwen27_steer_served.zig");
 const Metal = lb.Metal;
 const Ring = q.tap_ring.Ring;
 const Context = q.dflash.runtime_model.Context;
@@ -28,13 +29,13 @@ pub fn opening(b: *Metal, s: *lanes.Stream, slot: u32) !Fill {
     if (s.yields()) return error.Yielded; // a background pass steps aside before it touches the slot
     const kept_at: u32 = if (s.reuse.saved) |saved| @as(*const q.snapshot.State, @ptrCast(@alignCast(saved))).at else 0;
     // as does one over slot 0's conversation when the cache cannot keep its end, unless a wide one and the point allow
-    if (slot == 0 and s.yield_check != null and s.max_new == 0 and
-        b.standing.warmYields(keepsEnd(s), resumable(b, s, 0), resumable(b, s, kept_at))) return error.Yielded;
+    if (slot == 0 and s.yield_check != null and s.max_new == 0 and b.standing.warmYields(keepsEnd(s), resumable(b, s, 0), resumable(b, s, kept_at))) return error.Yielded;
     if (b.vision != null and s.images.len > 0 and b.image_fill != null and b.image_fill != s) return error.LaneMemory;
     try recover(b, s);
+    steer_served.syncSlots(b.runner, &b.owners);
     b.runner.rope[slot] = try images.layout(b.vision, s);
     const d = b.drafter(slot);
-    const replay: resume_rules.Replay = if (slot == 0) b.standing.replayed(ids, s.decode_spans) else .{}; // before take
+    const replay: resume_rules.Replay = if (slot == 0 and b.standing.matchesAlpha(steer_served.effectiveAlpha(b.runner, s))) b.standing.replayed(ids, s.decode_spans) else .{}; // before take
     const resumed = if (slot == 0) try takeStanding(b, s, kept_at) else 0; // slot 0's own state: nothing copied
     if (resumed == 0) {
         if (d) |x| try x.reset() else try b.runner.reset(slot);
@@ -209,7 +210,6 @@ pub fn cancelPrefill(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
     const b: *Metal = @ptrCast(@alignCast(ptr));
     if (b.fills.get(s)) |f| s.keepInterruptedPrefill(@intCast(f.at));
 }
-
 /// A pass that failed or went back to the queue frees its slot, pages and promise (a standing slot 0's rows stay).
 fn drop(b: *Metal, slot: u32) void {
     b.give_back[slot] = b.runner.kv_step != null;
@@ -256,7 +256,7 @@ fn standsAt(b: *const Metal, at: usize) bool {
 
 /// How `s` resumes from what slot 0 stands at, past the cache's restore point `kept_at` (qwen27_resume.zig).
 fn resumable(b: *const Metal, s: *const lanes.Stream, kept_at: u32) resume_rules.Resume {
-    if (!slotResume(b) or !plain(s) or !standsAt(b, b.standing.tokens.len)) return .none;
+    if (!slotResume(b) or !plain(s) or !standsAt(b, b.standing.tokens.len) or !b.standing.matchesAlpha(steer_served.effectiveAlpha(b.runner, s))) return .none;
     return b.standing.plan(s.prompt(), s.decode_spans, kept_at);
 }
 
@@ -307,7 +307,7 @@ fn leave(b: *Metal, s: *lanes.Stream) void {
         }
         s.keepInterruptedPrefill(at);
     }
-    b.standing.leave(b.gpa, .{ .at = at, .prompt_len = @intCast(s.prompt_len), .context_len = @intCast(s.context.items.len), .fill_at = landed, .ended = ended }, s.context.items, s.decode_spans);
+    b.standing.leave(b.gpa, .{ .at = at, .prompt_len = @intCast(s.prompt_len), .context_len = @intCast(s.context.items.len), .fill_at = landed, .ended = ended, .glp_alpha = steer_served.effectiveAlpha(b.runner, s) }, s.context.items, s.decode_spans);
 }
 
 /// Where slot 0's pass from `at` keeps its rewind point: its history's end (0: none, or it resumed in a `replay`).
@@ -514,10 +514,10 @@ pub fn promote(b: *Metal) void {
 pub fn refill(b: *Metal, prompt: []const u32) !void {
     b.standing.deinit(b.gpa);
     b.runner.rope[0] = .{};
+    steer_served.syncSlots(b.runner, &b.owners);
     if (b.draft) |d| try d.reset() else try b.runner.reset(0);
     if (b.draft) |d| try d.generation.prefill(prompt, 128) else try (q.session.Session{ .runner = b.runner }).prefill(prompt, 128);
 }
-
 /// A lone stream's copies: what followed the latest earlier match of its context's end.
 const Copies = struct {
     lookup: lanes.SuffixLookup,

@@ -237,6 +237,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .silence_guard = args.silence.enabled(),
         .speech = args.speech,
         .cfg = args.cfg.options(),
+        .glp_policy = @import("glp_startup.zig").policy(args.glp),
         .prompt_seed = args.prompt_seed,
         .cache_salt_per_key = args.cache_salt_per_key,
         .sse_keepalive_s = keepalive_s,

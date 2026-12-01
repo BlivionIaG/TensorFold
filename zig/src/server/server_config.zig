@@ -49,6 +49,7 @@ pub const Config = struct {
     silence_guard: bool = false,
     speech: @import("speech_cli.zig").Flags = .{},
     cfg: ?@import("drama_cfg.zig").Options = null,
+    glp_policy: ?@import("glp_startup.zig").RequestPolicy = null,
     /// The flock a voice holds while it synthesizes, so batch work on this GPU gives way (gpu_turn.zig).
     speech_lock: []const u8 = @import("gpu_turn.zig").path,
     prompt_seed: bool = false, // --prompt-seed: historical prompt-keyed sampling when a request omits its seed

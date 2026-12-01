@@ -32,8 +32,8 @@ fn padded(rows: usize) usize {
 /// The groups of a row that write their own partial, four threads to a group.
 const xs_groups = steer.threads / 4;
 
-/// A control's planted fault: a NaN dropped, a wrong normalisation, a contracted add, or an unguarded zero step.
-const Variant = enum { production, nan, norm, contracted, unguarded };
+/// Planted control faults for NaN, norm, contracted add, zero-step guard, and row leakage.
+const Variant = enum { production, nan, norm, contracted, unguarded, row_leak };
 
 /// Strengths whose products round, so the add's order shows: a power of two leaves every product exact.
 const ordered_strengths = [_]f32{ 0.1, 0.3 };
@@ -66,8 +66,9 @@ fn source(a: std.mem.Allocator, variant: Variant) ![]u8 {
         .nan => edit(a, text, "const float v = step == 0.0f ? hv[i] : (hv[i] + step);", "const float v = isnan(hv[i]) ? 0.0f : (step == 0.0f ? hv[i] : (hv[i] + step));"),
         // The norm's own division, wrong: the row the model reads changes and the steered row does not.
         .norm => edit(a, text, "total / float(K)", "total"),
-        .contracted => edit(a, text, "const float v = step == 0.0f ? hv[i] : (hv[i] + step);", "const float v = step == 0.0f ? hv[i] : fma(ALPHA, d, hv[i]);"),
+        .contracted => edit(a, text, "const float v = step == 0.0f ? hv[i] : (hv[i] + step);", "const float v = step == 0.0f ? hv[i] : fma(alpha, d, hv[i]);"),
         .unguarded => edit(a, text, "const float v = step == 0.0f ? hv[i] : (hv[i] + step);", "const float v = hv[i] + step;"),
+        .row_leak => edit(a, text, "const float alpha = ALPHA_ROWS[m];", "const float alpha = ALPHA_ROWS[0];"),
     };
 }
 
@@ -92,6 +93,7 @@ pub const Probe = struct {
     epsilon: rig_.Ref = undefined,
     dims: rig_.Ref = undefined,
     dir: rig_.Ref = undefined,
+    alpha_rows: rig_.Ref = undefined,
     ho: rig_.Ref = undefined,
     xo: rig_.Ref = undefined,
     xs: rig_.Ref = undefined,
@@ -141,6 +143,10 @@ pub const Probe = struct {
         const dims = [2]i32{ @intCast(shape.rows), @intCast(p.groups) };
         p.dims = try p.rig.input(std.mem.asBytes(&dims));
         p.dir = try p.rig.input(std.mem.sliceAsBytes(s.dir));
+        const alphas = try p.a.alloc(f32, shape.rows);
+        defer p.a.free(alphas);
+        @memset(alphas, alpha);
+        p.alpha_rows = try p.rig.input(std.mem.sliceAsBytes(alphas));
         p.ho = try p.rig.output(shape.rows * width * 2);
         p.xo = try p.rig.scratch(shape.rows * width * 2);
         p.xs = try p.rig.scratch(xs_groups * p.groups * 4);
@@ -167,7 +173,7 @@ pub const Probe = struct {
         e.setBuffer(p.xo.buf, p.xo.off, 6);
         e.setBuffer(p.xs.buf, p.xs.off, 7);
         e.setBuffer(p.dir.buf, p.dir.off, 8);
-        e.setValue(p.alpha, 9);
+        e.setBuffer(p.alpha_rows.buf, p.alpha_rows.off, 9);
         e.dispatchGroups(mtl.Size.of(1, p.groups, 1), mtl.Size.of(steer.threads, 1, 1));
         try p.rig.finish(pass);
     }
@@ -261,13 +267,14 @@ pub const Suite = struct {
     queue: mtl.Queue,
     kernels: *std.ArrayList(g.Kernel),
     probes: std.ArrayList(*Probe) = .empty,
-    libs: [5]?mtl.Library = @splat(null),
+    libs: [6]?mtl.Library = @splat(null),
     norm_lib: ?mtl.Library = null,
     norm_pipe: ?mtl.Pipeline = null,
     fault_lib: ?mtl.Library = null,
     fault_pipe: ?mtl.Pipeline = null,
     contracted_pipe: ?mtl.Pipeline = null,
     unguarded_pipe: ?mtl.Pipeline = null,
+    row_leak_pipe: ?mtl.Pipeline = null,
 
     /// The family's plain norm kernel, the one the fused kernel's normalisation must agree with.
     fn normPipeline(s: *Suite) !mtl.Pipeline {
@@ -372,6 +379,70 @@ pub const Suite = struct {
             " the unguarded add drops the sign bit in every one\n", .{checked});
     }
 
+    /// Mixed per-row alphas steer each row independently, preserve -0.0 on alpha=0 rows, and catch row-0 leakage.
+    fn mixedAlphaRows(s: *Suite, seed: u64) !void {
+        const leak_lib = try s.library(.row_leak);
+        if (s.row_leak_pipe == null) s.row_leak_pipe = try mtl.Pipeline.init(s.device, leak_lib, symbol, false);
+        const pattern = [_]f32{ 0.0, 1.0, 0.25, 0.0, 0.5, 0.0, 1.5, 0.75 };
+        var checked_rows: usize = 0;
+        for (s.probes.items) |p| {
+            if (!std.mem.eql(u8, p.spec.name, "qwen27 steer")) continue;
+            defer p.rig.reset();
+            for (p.spec.served, 0..) |shape, i| {
+                if (shape.rows < 2) continue;
+                if (!try p.load(shape, 1.0, .random, seed +% i)) return error.RefusedServedShape;
+                const ab = p.rig.bytes(p.alpha_rows, p.rows * 4);
+                const hb = p.rig.bytes(p.h, p.rows * width * 2);
+                const rb = p.rig.bytes(p.residual, p.rows * width * 2);
+                const db = p.rig.bytes(p.dir, width * 4);
+                for (0..width) |j| {
+                    const dv = std.mem.bytesToValue(f32, db[j * 4 ..][0..4]);
+                    if (dv == 0) std.mem.writeInt(u32, db[j * 4 ..][0..4], @bitCast(@as(f32, 0.5)), .little);
+                }
+                for (0..p.rows) |r| {
+                    const row_a = pattern[r % pattern.len];
+                    std.mem.writeInt(u32, ab[r * 4 ..][0..4], @bitCast(row_a), .little);
+                    if (row_a == 0.0) {
+                        for (0..width) |j| {
+                            const idx = (r * width + j) * 2;
+                            std.mem.writeInt(u16, hb[idx..][0..2], 0x8000, .little);
+                            std.mem.writeInt(u16, rb[idx..][0..2], 0x8000, .little);
+                        }
+                    }
+                }
+                try p.run();
+                const got = try p.a.dupe(u8, p.rig.bytes(p.ho, p.rows * width * 2));
+                defer p.a.free(got);
+                for (0..p.rows) |r| {
+                    const row_a = pattern[r % pattern.len];
+                    for (0..width) |j| {
+                        const idx = (r * width + j) * 2;
+                        const h_f = c.fromBf16(std.mem.readInt(u16, hb[idx..][0..2], .little));
+                        const r_f = c.fromBf16(std.mem.readInt(u16, rb[idx..][0..2], .little));
+                        const sum_bf = c.fromBf16(c.toBf16(h_f + r_f));
+                        const d_f = std.mem.bytesToValue(f32, db[j * 4 ..][0..4]);
+                        const want_u16 = if (row_a == 0.0) @as(u16, 0x8000) else steer.bits(sum_bf, row_a, d_f);
+                        if (std.mem.readInt(u16, got[idx..][0..2], .little) != want_u16) return error.MixedRowAlphaMismatch;
+                    }
+                }
+                try p.runWith(s.row_leak_pipe.?);
+                const leaked = p.rig.bytes(p.ho, p.rows * width * 2);
+                var nonzero_row_mismatches: usize = 0;
+                for (0..p.rows) |r| {
+                    const row_a = pattern[r % pattern.len];
+                    if (row_a == pattern[0]) continue;
+                    const idx = r * width * 2;
+                    if (std.mem.readInt(u16, leaked[idx..][0..2], .little) != std.mem.readInt(u16, got[idx..][0..2], .little)) {
+                        nonzero_row_mismatches += 1;
+                    }
+                }
+                if (nonzero_row_mismatches == 0) return error.RowLeakControlNotCaught;
+                checked_rows += p.rows;
+            }
+        }
+        std.debug.print("PASS mixed-alpha-rows: {d} rows match per-row reference and preserve -0.0; row-0 leak fails on steered rows\n", .{checked_rows});
+    }
+
     fn library(s: *Suite, variant: Variant) !mtl.Library {
         const at: usize = @backingInt(variant);
         if (s.libs[at]) |l| return l;
@@ -392,6 +463,7 @@ pub const Suite = struct {
             try s.normalisedRows(seed);
             try s.orderedRows(seed);
             try s.zeroStepRows(seed);
+            try s.mixedAlphaRows(seed);
         }
     }
 
@@ -421,5 +493,6 @@ pub const Suite = struct {
         if (s.fault_pipe) |pipe| pipe.deinit();
         if (s.contracted_pipe) |pipe| pipe.deinit();
         if (s.unguarded_pipe) |pipe| pipe.deinit();
+        if (s.row_leak_pipe) |pipe| pipe.deinit();
     }
 };
