@@ -6,6 +6,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 - Metal and CUDA steering: opt-in GLP additive steering for Inkling 2 Mini on Metal at `ffn_out_pre_residual` (`--glp FILE`, `--glp-alpha`, including `--glp-alpha 0` loaded-zero bypass) and standalone DeepSeek-V4.1 paired GLPv3 reader and CUDA contract support (#5330).
 
+- Tests: the Kolibri-1 CUDA layer tests (`kolibri-reference`, `kolibri-layers`) refuse an IDs fixture shorter than their cases read, and the float64 reference refuses a token ID past the vocabulary, each by name instead of reading past the buffer; nothing served changes.
+
 - Tests: the prompt-cache borrowed-spill test waits on the write's completion instead of on scheduling, so it no longer flakes under load.
 
 - Build: Windows host steps skip the WindowsApps python3 alias, so the Metal lint step runs there (fixes the Windows failure from #5691).
