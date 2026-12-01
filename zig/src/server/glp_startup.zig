@@ -4,6 +4,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const api = @import("engine_api");
 const glp = api.glp;
+const json = @import("json");
+const errors = @import("errors.zig");
 const log = @import("log.zig");
 const cfg = @import("checkpoint_config");
 const cli_flag = @import("cli_flag.zig");
@@ -15,6 +17,8 @@ pub const steers = builtin.os.tag == .macos;
 pub const flags = [_]cli_flag.Flag{
     .{ .name = "--glp", .path = true, .native = true, .advertised = steers },
     .{ .name = "--glp-alpha", .native = true, .advertised = steers },
+    .{ .name = "--glp-allow-request-alpha", .kind = .store_true, .native = true, .advertised = steers },
+    .{ .name = "--glp-alpha-max", .native = true, .advertised = steers },
 };
 
 /// The model type of the family that takes a control vector: Qwen3.8-27B.
@@ -26,24 +30,68 @@ const steer_hidden: usize = 5120;
 /// The bytes a control vector file may hold; a 64-layer 5120-wide vector is about 1.3 MiB.
 const file_limit: usize = 64 << 20;
 
-/// What the --glp flags hold: the file the operator named, the strength and the vector the file carries.
+/// Request-level control vector policy resolved from startup flags for HTTP admission and caching.
+pub const RequestPolicy = struct {
+    file_sha256: [32]u8,
+    default_alpha: f32,
+    max_alpha: f32,
+    allow_request_alpha: bool = false,
+};
+
+/// What the --glp flags hold: the file the operator named, strength policy and the vector the file carries.
 pub const Vec = struct {
     /// The file's path, as the operator wrote it (null: no file named).
     path: ?[]const u8 = null,
     /// The strength the operator gave (null: the file's own alpha_default is in force).
     alpha: ?f64 = null,
+    /// Upper bound on per-request `glp_alpha` overrides (null: defaults to `alpha` when > 0).
+    alpha_max: ?f64 = null,
+    /// Opt-in flag permitting valid per-request `glp_alpha` values between 0 and `max_alpha`.
+    allow_request_alpha: bool = false,
     /// The vector the file carries, read once at startup (null: the file was not read).
     vector: ?glp.Vector = null,
 };
 
 /// The --glp file with the path the operator gave; null when the operator named none.
 pub fn withPath(g: ?Vec, path: []const u8) Vec {
-    return .{ .path = path, .alpha = if (g) |v| v.alpha else null };
+    var out = g orelse Vec{};
+    out.path = path;
+    return out;
 }
 
 /// The --glp file with the strength the operator gave; null when the operator named none.
 pub fn withAlpha(g: ?Vec, alpha: f64) Vec {
-    return .{ .path = if (g) |v| v.path else null, .alpha = alpha };
+    var out = g orelse Vec{};
+    out.alpha = alpha;
+    return out;
+}
+
+/// Records `--glp-allow-request-alpha` while preserving any other startup steering fields.
+pub fn withRequestAlpha(g: ?Vec) Vec {
+    var out = g orelse Vec{};
+    out.allow_request_alpha = true;
+    return out;
+}
+
+/// Records `--glp-alpha-max` while preserving any other startup steering fields.
+pub fn withAlphaMax(g: ?Vec, alpha_max: f64) Vec {
+    var out = g orelse Vec{};
+    out.alpha_max = alpha_max;
+    return out;
+}
+
+/// Derives the server request policy from validated startup steering flags.
+pub fn policy(g: ?Vec) ?RequestPolicy {
+    const v = g orelse return null;
+    const vec = v.vector orelse return null;
+    const def = canonicalZero(alphaOf(v));
+    const max_a: f32 = if (v.alpha_max) |m| @floatCast(m) else def;
+    return .{ .file_sha256 = vec.file_sha256, .default_alpha = def, .max_alpha = max_a, .allow_request_alpha = v.allow_request_alpha };
+}
+
+/// Canonicalizes negative zero to positive zero.
+fn canonicalZero(a: f32) f32 {
+    return if (a == 0) 0 else a;
 }
 
 /// A finite strength above 0, as --glp-alpha gives it; null for anything else.
@@ -54,16 +102,53 @@ pub fn strength(v: []const u8) ?f64 {
     return x;
 }
 
+/// A finite non-negative strength (>= 0), accepted by --glp-alpha when per-request overrides are armed.
+pub fn strengthNonNegative(v: []const u8) ?f64 {
+    const x = @import("fields.zig").pyFloat(v) orelse return null;
+    const applied: f32 = @floatCast(x);
+    if (!std.math.isFinite(applied) or applied < 0) return null;
+    return if (applied == 0) 0 else x;
+}
+
+/// Validates and parses optional per-request `glp_alpha` from an HTTP body, failing closed.
+pub fn requestAlpha(pol_opt: ?RequestPolicy, cx: *errors.Cx, body: json.Value) errors.Refused!?f32 {
+    const v = body.field("glp_alpha") orelse return null;
+    const pol = pol_opt orelse return cx.refuse("glp_alpha is not enabled on this server: start with --glp and --glp-allow-request-alpha");
+    if (!pol.allow_request_alpha) return cx.refuse("glp_alpha is not enabled on this server: start with --glp-allow-request-alpha");
+    if (v != .int and v != .float) return cx.refuse("glp_alpha must be a finite number or null");
+    const raw = v.float64() orelse return cx.refuse("glp_alpha must be a finite number or null");
+    const alpha: f32 = @floatCast(raw);
+    if (!std.math.isFinite(alpha) or alpha < 0 or alpha > pol.max_alpha) {
+        return cx.fail(.request, "glp_alpha must be finite and between 0 and {d}", .{pol.max_alpha});
+    }
+    return canonicalZero(alpha);
+}
+
 /// Read the file the operator named and accept it; the message says why not, or null when it is read.
 pub fn read(a: std.mem.Allocator, g: *?Vec) error{OutOfMemory}!?[]const u8 {
     const v = g.* orelse return null;
-    const path = v.path orelse return "argument --glp-alpha: needs --glp";
+    const path = v.path orelse {
+        if (v.allow_request_alpha) return "argument --glp-allow-request-alpha: needs --glp";
+        if (v.alpha_max != null) return "argument --glp-alpha-max: needs --glp";
+        return "argument --glp-alpha: needs --glp";
+    };
+    if (v.alpha_max != null and !v.allow_request_alpha) return "argument --glp-alpha-max: needs --glp-allow-request-alpha";
+    if (v.alpha) |x| {
+        const applied: f32 = @floatCast(x);
+        if (!v.allow_request_alpha and applied <= 0) return "argument --glp-alpha: expected a finite strength above 0";
+    }
     var why: glp.Why = .{};
     const loaded = load(a, path, v.alpha, &why) catch |e| {
         if (e == error.OutOfMemory) return error.OutOfMemory;
         return try std.fmt.allocPrint(a, "argument --glp: {s}", .{why.text()});
     };
-    g.* = .{ .path = path, .alpha = v.alpha, .vector = loaded };
+    const default_alpha: f32 = canonicalZero(if (v.alpha) |x| @floatCast(x) else loaded.alpha);
+    if (v.allow_request_alpha) {
+        if (default_alpha == 0 and v.alpha_max == null) return "argument --glp-alpha 0: needs --glp-alpha-max when --glp-allow-request-alpha is set";
+        const max_a: f32 = if (v.alpha_max) |m| @floatCast(m) else default_alpha;
+        if (max_a < default_alpha) return "argument --glp-alpha-max: must be at least the default --glp-alpha";
+    }
+    g.* = .{ .path = path, .alpha = v.alpha, .alpha_max = v.alpha_max, .allow_request_alpha = v.allow_request_alpha, .vector = loaded };
     return null;
 }
 
@@ -203,8 +288,8 @@ fn backendName(backend: []const u8) []const u8 {
 
 /// The strength in force: the operator's, or the file's own.
 pub fn alphaOf(v: Vec) f32 {
-    if (v.alpha) |x| return @floatCast(x);
-    return v.vector.?.alpha;
+    if (v.alpha) |x| return canonicalZero(@floatCast(x));
+    return canonicalZero(v.vector.?.alpha);
 }
 
 /// The line that reports what is in force: the file (escaped), its SHA-256, that replies are steered, and the rest.
@@ -212,15 +297,31 @@ pub fn report(a: std.mem.Allocator, v: Vec) void {
     const vector = v.vector orelse return;
     const sha = std.fmt.bytesToHex(vector.sha256, .lower);
     const file_sha = std.fmt.bytesToHex(vector.file_sha256, .lower);
-    log.line("glp on: replies are steered by the control vector in \"{f}\" (file sha256: {s}; alpha: {d:.2}; layers: {d} ({s}); base: {s}; tensor digest: {s})", .{
-        std.zig.fmtString(v.path orelse ""),
-        file_sha[0..],
-        alphaOf(v),
-        vector.layers.len,
-        layerIds(a, vector.layers),
-        base(a, vector),
-        fmt(a, "{s} ({s})", .{ sha[0..12], if (vector.claims_digest) "verified" else "the file claims none" }),
-    });
+    const alpha = alphaOf(v);
+    if (v.allow_request_alpha) {
+        const max_a: f32 = if (v.alpha_max) |m| @floatCast(m) else alpha;
+        log.line("glp {s}: control vector in \"{f}\" accepts request glp_alpha in [0, {d:.2}] (file sha256: {s}; alpha: {d:.2}; layers: {d} ({s}); base: {s}; tensor digest: {s})", .{
+            if (alpha == 0) "armed" else "on",
+            std.zig.fmtString(v.path orelse ""),
+            max_a,
+            file_sha[0..],
+            alpha,
+            vector.layers.len,
+            layerIds(a, vector.layers),
+            base(a, vector),
+            fmt(a, "{s} ({s})", .{ sha[0..12], if (vector.claims_digest) "verified" else "the file claims none" }),
+        });
+    } else {
+        log.line("glp on: replies are steered by the control vector in \"{f}\" (file sha256: {s}; alpha: {d:.2}; layers: {d} ({s}); base: {s}; tensor digest: {s})", .{
+            std.zig.fmtString(v.path orelse ""),
+            file_sha[0..],
+            alpha,
+            vector.layers.len,
+            layerIds(a, vector.layers),
+            base(a, vector),
+            fmt(a, "{s} ({s})", .{ sha[0..12], if (vector.claims_digest) "verified" else "the file claims none" }),
+        });
+    }
     if (vector.transferred) log.line("warning: this vector was derived at {f}, not at {f}: it is applied at the residual stream", .{ std.zig.fmtString(vector.derived_at), std.zig.fmtString(vector.hook_point) });
 }
 

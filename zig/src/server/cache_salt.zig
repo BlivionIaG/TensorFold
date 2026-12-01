@@ -30,6 +30,15 @@ pub fn ofRequest(srv: *const Server, salt: u64, digest: ?[32]u8) u64 {
     return withKey(&srv.tool_ids, srv.config.cache_salt_per_key, salt, digest);
 }
 
+/// Mixes a control vector digest and canonical fp32 strength into the request prompt-cache salt.
+pub fn withGlp(secret: *const Key, salt: u64, file_sha256: *const [32]u8, alpha: f32) u64 {
+    var payload: [36]u8 = undefined;
+    @memcpy(payload[0..32], file_sha256);
+    const canon: f32 = if (alpha == 0) 0 else alpha;
+    std.mem.writeInt(u32, payload[32..36], @bitCast(canon), .little);
+    return mix(secret, salt, "glp", &payload);
+}
+
 /// HMAC-SHA-256 under the server's secret over a domain, the earlier salt and one part; never 0 (0 is no salt).
 fn mix(secret: *const Key, prior: u64, comptime tag: []const u8, part: []const u8) u64 {
     var h = secret.mac; // the tool-call ids' key (ids.zig): a salt can't be tested offline against an exposed cache key
@@ -107,4 +116,17 @@ test "salts per key: no salt a client sends reproduces another key's, nor a keyl
         try std.testing.expect(on1 != key2 and on1 != key1 and on1 != own and own != key2 and own != key1);
         try std.testing.expect(on1 != withKey(&k, true, own, d2)); // the same salt on two keys: apart
     }
+}
+
+test "glp cache salt isolates strengths and canonicalizes negative zero" {
+    const k = Key.of("one server's secret");
+    const d1: [32]u8 = @splat(0xaa);
+    const d2: [32]u8 = @splat(0xbb);
+    const s0_pos = withGlp(&k, 0, &d1, 0.0);
+    const s0_neg = withGlp(&k, 0, &d1, @as(f32, -0.0));
+    const s1 = withGlp(&k, 0, &d1, 1.0);
+    const s2 = withGlp(&k, 0, &d2, 1.0);
+    try std.testing.expect(s0_pos != 0 and s0_pos == s0_neg);
+    try std.testing.expect(s0_pos != s1 and s1 != s2 and s0_pos != s2);
+    try std.testing.expect(withGlp(&k, 42, &d1, 1.0) != s1);
 }

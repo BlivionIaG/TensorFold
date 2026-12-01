@@ -29,16 +29,17 @@ fn pipeline(k: *quant.Kernels, plan: *steer.Plan, width: u32) !mtl.Pipeline {
     return plan.pipeline.?;
 }
 
-/// The norm with a direction inside it: alpha times the direction is added before the normalisation reads the row.
-pub fn encode(k: *quant.Kernels, plan: *steer.Plan, input_encoder: mtl.ComputeEncoder, h: Ref, residual: Ref, weight: Ref, eps: Ref, dims: Ref, combined: Ref, out: Ref, xs: Ref, dir: mtl.Buffer, width: u32, rows: u32) !void {
+/// The norm with a direction inside it: each row adds its alpha times the direction before normalisation.
+pub fn encode(k: *quant.Kernels, plan: *steer.Plan, input_encoder: mtl.ComputeEncoder, h: Ref, residual: Ref, weight: Ref, eps: Ref, dims: Ref, combined: Ref, out: Ref, xs: Ref, dir: mtl.Buffer, row_offset: u32, width: u32, rows: u32) !void {
     var span = profile.begin(k.profiler, input_encoder, .norm);
     errdefer span.cancel();
     const e = span.encoder;
+    const alpha_buf = plan.alpha_rows orelse return error.MissingSteerAlphaRows;
 
     e.setPipeline(try pipeline(k, plan, width));
     inline for (.{ h, residual, weight, eps, dims, combined, out, xs }, 0..) |r, i| e.setBuffer(r.buffer, r.offset, i);
     e.setBuffer(dir, 0, 8);
-    e.setValue(plan.alpha, 9);
+    e.setBuffer(alpha_buf, @as(usize, row_offset) * @sizeOf(f32), 9);
     e.dispatchGroups(mtl.Size.of(1, quant.padded(rows), 1), mtl.Size.of(width / 16, 1, 1));
     // The steered output has no tf_sq_fits words: the last plain norm's must not outlive it.
     k.fits = null;

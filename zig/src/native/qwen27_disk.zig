@@ -91,7 +91,7 @@ pub fn identity(h: *Host, io: std.Io, a: Allocator, dir: []const u8, drafter: ?[
     disk_identity.machine(&w, std.mem.span(h.model.device.name()));
     disk_identity.profile(&w, .{ .family = if (h.model.config.looped) "sensenova_loop" else if (h.model.config.moe()) "qwen3_5_moe" else "qwen3_5", .backend = "metal" });
     const base = withPolicy(w.final(), h);
-    return .{ .id = if (steering) |g| withSteering(base, &g.vector.file_sha256, g.alpha) else base, .rate = p.rate };
+    return .{ .id = if (steering) |g| (if (g.alpha > 0) withSteering(base, &g.vector.file_sha256, g.alpha) else base) else base, .rate = p.rate };
 }
 
 /// A fixed prompt's state through slot 0 (whole 128-row chunks, a decoded span, a short tail), hashed, and its rate.

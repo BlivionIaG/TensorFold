@@ -83,6 +83,8 @@ pub const Request = struct {
     return_progress: bool = false,
     /// The full salt id that produced `cache_key`, compared separately from its non-injective masked words.
     cache_salt: u64 = 0,
+    /// Optional per-request control-vector strength overriding the server default (null: use server default).
+    glp_alpha: ?f32 = null,
     /// Folded Memory Weights v3: latest user-turn token ids for the neural gate (empty: skip memory gating).
     memory_query: []const u32 = &.{},
     /// Leading prompt tokens to strip when memory fires (e.g. an empty template system header).

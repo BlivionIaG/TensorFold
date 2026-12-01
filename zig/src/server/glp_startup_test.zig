@@ -380,3 +380,39 @@ test "Qwen3.8-27B rejects a different snapshot revision on the same cached repo 
         }
     }
 }
+
+test "--glp-allow-request-alpha and --glp-alpha-max enforce startup bounds" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expect(serve.strengthNonNegative("0") != null);
+    try std.testing.expect(serve.strengthNonNegative("-0.0") != null);
+    try std.testing.expect(serve.strengthNonNegative("-0.1") == null);
+    var only_req: ?serve.Vec = serve.withRequestAlpha(null);
+    try std.testing.expect(std.mem.indexOf(u8, try refused(a, &only_req), "needs --glp") != null);
+    var only_max: ?serve.Vec = serve.withAlphaMax(null, 2.0);
+    try std.testing.expect(std.mem.indexOf(u8, try refused(a, &only_max), "needs --glp") != null);
+
+    var f = try Fixture.make(a, width, width, &.{ 1, 2 }, .{ .layers = &.{} }, 1.0);
+    defer f.tmp.cleanup();
+    const vec_path = f.g.?.path.?;
+
+    var g_max_without: ?serve.Vec = serve.withAlphaMax(serve.withPath(null, vec_path), 2.0);
+    try std.testing.expect(std.mem.indexOf(u8, try refused(a, &g_max_without), "--glp-allow-request-alpha") != null);
+
+    var g_zero_without: ?serve.Vec = serve.withAlpha(serve.withPath(null, vec_path), 0.0);
+    try std.testing.expect(std.mem.indexOf(u8, try refused(a, &g_zero_without), "above 0") != null);
+
+    var g_zero_no_max: ?serve.Vec = serve.withRequestAlpha(serve.withAlpha(serve.withPath(null, vec_path), 0.0));
+    try std.testing.expect(std.mem.indexOf(u8, try refused(a, &g_zero_no_max), "--glp-alpha-max") != null);
+
+    var g_max_lt_def: ?serve.Vec = serve.withAlphaMax(serve.withRequestAlpha(serve.withAlpha(serve.withPath(null, vec_path), 1.5)), 1.0);
+    try std.testing.expect(std.mem.indexOf(u8, try refused(a, &g_max_lt_def), "at least the default") != null);
+
+    var g_ok: ?serve.Vec = serve.withAlphaMax(serve.withRequestAlpha(serve.withAlpha(serve.withPath(null, vec_path), 0.0)), 2.0);
+    try std.testing.expectEqual(@as(?[]const u8, null), try serve.read(a, &g_ok));
+    const pol = serve.policy(g_ok).?;
+    try std.testing.expect(pol.allow_request_alpha);
+    try std.testing.expectEqual(@as(f32, 0.0), pol.default_alpha);
+    try std.testing.expectEqual(@as(f32, 2.0), pol.max_alpha);
+}

@@ -164,6 +164,7 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
         return cx.refuse("return_progress cannot be served with n above 1 or a list of prompts");
     input.logprobs = logprobs;
     input.cache_salt = try @import("cache_salt.zig").field(&srv.tool_ids, cx, body);
+    input.glp_alpha = try @import("glp_startup.zig").requestAlpha(srv.config.glp_policy, cx, body);
     input.kept_probs = try @import("kept_probs.zig").asked(cx, body, logprobs);
     try @import("completion_echo.zig").plan(srv, cx, body, &input, !is_chat, streamed);
     var policy: tool_stream.Policy = .{};

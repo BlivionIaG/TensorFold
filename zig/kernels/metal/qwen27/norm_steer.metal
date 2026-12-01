@@ -17,7 +17,7 @@ typedef half float16_t;
   device bfloat16_t* XO [[buffer(6)]],
   device float* XS [[buffer(7)]],
   const device float* DIR [[buffer(8)]],
-  constant float& ALPHA [[buffer(9)]],
+  const device float* ALPHA_ROWS [[buffer(9)]],
   uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
   uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
   uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
@@ -34,6 +34,7 @@ Q27_SPECIALIZE
     if ((t & 3) == 0) XS[(t >> 2) * MP + m] = 0.0f;
     return;
   }
+  const float alpha = ALPHA_ROWS[m];
   const int base = int(m) * K + int(t) * E;
   const int dbase = int(t) * E;
   float hv[E];
@@ -50,7 +51,7 @@ Q27_SPECIALIZE
   float ss = 0.0f;
   for (int i = 0; i < E; i++) {
     const float d = dv[i];
-    const float step = ALPHA * d;
+    const float step = alpha * d;
     // a zero step leaves the rounded residual alone, so a negative zero stays negative
     const float v = step == 0.0f ? hv[i] : (hv[i] + step);
     const bfloat rounded = bfloat(v);

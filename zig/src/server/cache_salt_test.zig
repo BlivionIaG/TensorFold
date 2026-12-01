@@ -524,3 +524,23 @@ test "cache salt isolation: two keys OCR pages never resume each other and each 
         if (first) |expected| try std.testing.expectEqualStrings(expected, markdown) else first = markdown;
     }
 }
+
+test "glp requestAlpha validates bounds fail-closed and canonicalizes negative zero" {
+    const glp_startup = @import("glp_startup.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cx: errors.Cx = .{ .a = a };
+    const off: glp_startup.RequestPolicy = .{ .file_sha256 = @splat(1), .default_alpha = 1.0, .max_alpha = 1.0, .allow_request_alpha = false };
+    const on: glp_startup.RequestPolicy = .{ .file_sha256 = @splat(1), .default_alpha = 0.0, .max_alpha = 2.0, .allow_request_alpha = true };
+    try std.testing.expectEqual(@as(?f32, null), try glp_startup.requestAlpha(null, &cx, (try json.parse(a, "{}")).ok));
+    try std.testing.expectEqual(@as(?f32, null), try glp_startup.requestAlpha(on, &cx, (try json.parse(a, "{\"glp_alpha\":null}")).ok));
+    try std.testing.expectError(error.Refused, glp_startup.requestAlpha(null, &cx, (try json.parse(a, "{\"glp_alpha\":1}")).ok));
+    try std.testing.expectError(error.Refused, glp_startup.requestAlpha(off, &cx, (try json.parse(a, "{\"glp_alpha\":1}")).ok));
+    for ([_][]const u8{ "{\"glp_alpha\":true}", "{\"glp_alpha\":\"1\"}", "{\"glp_alpha\":-0.1}", "{\"glp_alpha\":2.01}" }) |bad| {
+        try std.testing.expectError(error.Refused, glp_startup.requestAlpha(on, &cx, (try json.parse(a, bad)).ok));
+    }
+    const z = (try glp_startup.requestAlpha(on, &cx, (try json.parse(a, "{\"glp_alpha\":-0.0}")).ok)).?;
+    try std.testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(z)));
+    try std.testing.expectEqual(@as(?f32, 1.5), try glp_startup.requestAlpha(on, &cx, (try json.parse(a, "{\"glp_alpha\":1.5}")).ok));
+}

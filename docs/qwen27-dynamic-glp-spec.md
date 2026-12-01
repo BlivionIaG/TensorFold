@@ -7,8 +7,9 @@ Qwen3.8-27B Metal checkpoint. It extends the startup-only mechanism documented i
 serve unsteered (`alpha == 0`) and steered (`alpha > 0`) requests side by side in
 the same batch without restarting or duplicating weights.
 
-Status: specification only; implementation, tests, kernel contracts, and device
-receipts follow in the code pull request.
+Status: implemented and qualified on Qwen3.8-27B Metal (`norm_steer.metal`,
+`--glp-allow-request-alpha`, `--glp-alpha-max`, `glp_alpha`, host tests, Metal
+kernel contract, and device receipts).
 
 ## Scope
 

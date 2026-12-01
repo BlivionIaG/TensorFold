@@ -1,7 +1,9 @@
 //! The control vector a served Qwen3.8-27B takes: its fit, its plan on the device and the line that reports it.
 const std = @import("std");
 const api = @import("engine_api");
-const q = @import("tensorfold").qwen27;
+const tf = @import("tensorfold");
+const q = tf.qwen27;
+const lanes = tf.lanes;
 const Allocator = std.mem.Allocator;
 
 /// Check whether a control vector matches the Qwen3.8-27B model's geometry, repo, and snapshot revision.
@@ -39,6 +41,21 @@ pub fn apply(gpa: Allocator, model: *q.model.Model, dir: []const u8, g: api.glp.
     };
 }
 
+/// Copies each slot's effective control-vector strength into the runner before encoding rounds.
+pub fn syncSlots(runner: *q.decode_round.Runner, owners: []const ?*lanes.Stream) void {
+    const plan = runner.model.steer orelse return;
+    const n = @min(@min(owners.len, runner.slots), runner.slot_alpha.len);
+    for (owners[0..n], 0..) |owner, i| {
+        runner.slot_alpha[i] = if (owner) |s| q.steer.canonicalAlpha(s.glp_alpha orelse plan.alpha) else plan.alpha;
+    }
+}
+
+/// Returns the canonical steering strength active for `s` on `runner` (0 when unsteered).
+pub fn effectiveAlpha(runner: *const q.decode_round.Runner, s: *const lanes.Stream) f32 {
+    const plan = runner.model.steer orelse return 0;
+    return q.steer.canonicalAlpha(s.glp_alpha orelse plan.alpha);
+}
+
 /// The line that reports the control vector this model steers with.
 pub fn report(g: api.glp.Glp) void {
     const v = g.vector;
@@ -50,7 +67,9 @@ pub fn report(g: api.glp.Glp) void {
         last = l.id;
     }
     var base: [320]u8 = undefined;
-    std.log.info("Qwen3.8-27B: control vector in force, replies are steered: alpha {d:.3}, {d} layers ({d}-{d}), base {s}, file sha256 {s}", .{
+    const state = if (g.alpha == 0) "control vector armed idle (alpha 0.000)" else "control vector in force, replies are steered";
+    std.log.info("Qwen3.8-27B: {s}: alpha {d:.3}, {d} layers ({d}-{d}), base {s}, file sha256 {s}", .{
+        state,
         g.alpha,
         v.layers.len,
         first,

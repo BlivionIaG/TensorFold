@@ -17,6 +17,7 @@ pub const Leaving = struct {
     context_len: u32,
     fill_at: u32,
     ended: bool, // finished as a reply does (not cancelled, not failed)
+    glp_alpha: f32 = 0,
 
     /// Whether the slot stands where a fresh pass would: a landed prompt chunk's end, or a reply's end or one short.
     pub fn kept(l: Leaving) bool {
@@ -39,6 +40,12 @@ pub const Standing = struct {
     rewind_at: u32 = 0, // where the rewind buffer holds slot 0's DeltaNet states and taps (0: none)
     reply: modes.Span = .{ 0, 0 }, // rows of a reply these tokens hold exactly as it was generated (empty: none)
     wide: bool = false, // the prompt cache keeps two full-context states: it holds a reply's end beside slot 0
+    glp_alpha: f32 = 0, // canonical steering strength applied to the standing rows
+
+    /// Returns whether `alpha` matches the steering strength of the standing slot rows.
+    pub fn matchesAlpha(st: *const Standing, alpha: f32) bool {
+        return st.glp_alpha == (if (alpha == 0) 0 else alpha);
+    }
 
     /// Frees the record; `wide`, the cache's size, stays.
     pub fn deinit(st: *Standing, gpa: std.mem.Allocator) void {
@@ -56,7 +63,7 @@ pub const Standing = struct {
         const canonical = (if (l.at <= l.prompt_len) modes.prefix(gpa, spans, l.at) else modes.reply(gpa, spans, l.prompt_len, l.at)) catch return;
         const tokens = gpa.dupe(u32, context[0..l.at]) catch return gpa.free(canonical);
         const own: modes.Span = if (l.at > l.prompt_len) .{ l.prompt_len, l.at } else if (reply[1] <= l.at) reply else .{ 0, 0 };
-        st.* = .{ .tokens = tokens, .spans = canonical, .rewind_at = if (rewind < l.at) rewind else 0, .reply = own, .wide = st.wide };
+        st.* = .{ .tokens = tokens, .spans = canonical, .rewind_at = if (rewind < l.at) rewind else 0, .reply = own, .wide = st.wide, .glp_alpha = if (l.glp_alpha == 0) 0 else l.glp_alpha };
     }
 
     /// The rewind point a pass resuming slot 0 at `n` keeps while it only extends the slot (0: none).
@@ -75,6 +82,7 @@ pub const Standing = struct {
     /// Uses up the record for a pass that `r` resumes in slot 0, keeping the rewind point and reply it carries.
     pub fn take(st: *Standing, gpa: std.mem.Allocator, r: Resume) void {
         const kept = st.carried(r);
+        const alpha = st.glp_alpha;
         const reply: modes.Span = switch (r) {
             .here => |n| if (st.reply[1] <= n) st.reply else .{ 0, 0 },
             .back, .none => .{ 0, 0 },
@@ -82,6 +90,7 @@ pub const Standing = struct {
         st.deinit(gpa);
         st.rewind_at = kept;
         st.reply = reply;
+        if (kept > 0 or reply[1] > 0) st.glp_alpha = alpha;
     }
 
     /// Before `take`: where `ids` (spans `spans`) sends back the reply these tokens hold, as it was generated.
@@ -460,4 +469,16 @@ test "qwen27 resume: message starts reach Qwen3.8-27B under the switch, never a 
 test "qwen27 resume: a salted stream never uses standing slot state" {
     try t.expect(plain(null));
     try t.expect(!plain(1));
+}
+
+test "qwen27 resume: mismatched glp_alpha refuses standing slot reuse while preserving matching rewind" {
+    var st: Standing = .{ .rewind_at = 3 };
+    defer st.deinit(t.allocator);
+    const context = [_]u32{ 1, 2, 3, 4, 5 };
+    st.leave(t.allocator, .{ .at = 4, .prompt_len = 4, .context_len = 5, .fill_at = 4, .ended = true, .glp_alpha = 1.0 }, &context, &.{});
+    try t.expect(st.matchesAlpha(1.0));
+    try t.expect(!st.matchesAlpha(0.0));
+    try t.expect(!st.matchesAlpha(-0.0));
+    st.take(t.allocator, .{ .back = 3 });
+    try t.expect(st.matchesAlpha(1.0));
 }
