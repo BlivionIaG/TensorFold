@@ -75,7 +75,14 @@ test "every refusal of its own is worded, the rest left to the server" {
 }
 
 test "the prompt cache's hooks compile against the store's vtable" {
+    const mdl = @import("cuda_model.zig");
     const pc: struct { bytes: *const fn (*anyopaque, u32) u64, save: *const fn (*anyopaque, ?*anyopaque, u32) anyerror!*anyopaque, restore: *const fn (*anyopaque, ?*anyopaque, *anyopaque) anyerror!void, drop: *const fn (*anyopaque, *anyopaque) void } = .{ .bytes = snap_bytes, .save = snap_save, .restore = snap_restore, .drop = snap_drop };
     try std.testing.expect(@intFromPtr(pc.save) != 0);
-    try std.testing.expectEqual(snap.bytes(100), snap_bytes(undefined, 100));
+    var m: mdl.Model = undefined;
+    m.kv_i8 = false;
+    var lb: be.Liquid = undefined;
+    lb.m = &m;
+    try std.testing.expectEqual(snap.bytes(100), snap_bytes(@ptrCast(&lb), 100));
+    m.kv_i8 = true;
+    try std.testing.expectEqual(snap.bytesFor(&m, 100), snap_bytes(@ptrCast(&lb), 100));
 }

@@ -48,11 +48,15 @@ pub const Kernels = struct {
     win: ?cuda.window_attention.WindowAttention = null,
     pattn: ?Function = null,
     pattn_sm72: Function,
+    pattn_i8_sm72: Function,
     wattn_prefill_sm72: Function,
     wattn_decode_sm72: Function,
     kv_write: Function,
+    kv_write_i8: Function,
     chunk: Function,
+    decode_i8_chunk: Function,
     merge: Function,
+    decode_i8_merge: Function,
     silu_mul: Function,
     conv: Function,
     commit: Function,
@@ -68,7 +72,10 @@ pub const Kernels = struct {
     gemm_i8_m64_db: Function,
     // DSpark drafter kernels (lfm3)
     dspark_kv_write: Function,
+    dspark_kv_write_i8: Function,
     dspark_attn: Function,
+    dspark_attn_batched: Function,
+    dspark_attn_batched_i8: Function,
     dspark_markov_score_i8: Function,
     dspark_markov_score_bf16: Function,
     dspark_markov_finish: Function,
@@ -85,10 +92,14 @@ pub const Kernels = struct {
     v_rms: Function,
     v_add: Function,
     v_conv3x3: Function,
+    v_conv3x3_quant_i8: Function,
     v_qk_rope: Function,
+    v_qk_rope_packed: Function,
     v_attn: Function,
+    v_attn_packed: Function,
     v_layer_norm: Function,
     v_layer_norm_quant_i8: Function,
+    v_layer_norm_merge4_quant_i8: Function,
     v_bias_gelu: Function,
     v_bias_gelu_quant_i8: Function,
     v_bias_add: Function,
@@ -122,6 +133,10 @@ pub const Kernels = struct {
         k.conv = try m[4].function("tf_liquid_conv_7");
         k.commit = try m[4].function("tf_liquid_commit_7");
         k.pattn_sm72 = try m[4].function("tf_lfm3_full_prefill_sm72");
+        k.pattn_i8_sm72 = try m[4].function("tf_lfm3_full_prefill_i8_sm72");
+        k.kv_write_i8 = try m[4].function("tf_lfm3_kv_write_i8_segs");
+        k.decode_i8_chunk = try m[4].function("tf_lfm3_full_decode_i8_chunk");
+        k.decode_i8_merge = try m[4].function("tf_lfm3_full_decode_i8_merge");
         k.wattn_prefill_sm72 = try m[4].function("tf_lfm3_sliding_prefill_sm72");
         k.wattn_decode_sm72 = try m[4].function("tf_lfm3_sliding_decode_sm72");
         k.add_rms_quant_i8 = try m[4].function("tf_lfm3_add_rms_quant_i8");
@@ -134,17 +149,24 @@ pub const Kernels = struct {
         k.gemm_i8_m16_db = try m[4].function("tf_lfm3_gemm_i8_m16_db");
         k.gemm_i8_m64_db = try m[4].function("tf_lfm3_gemm_i8_m64_db");
         k.dspark_kv_write = try m[4].function("tf_lfm3_dspark_kv_write");
+        k.dspark_kv_write_i8 = try m[4].function("tf_lfm3_dspark_kv_write_i8");
         k.dspark_attn = try m[4].function("tf_lfm3_dspark_attn_sm72");
+        k.dspark_attn_batched = try m[4].function("tf_lfm3_dspark_attn_batched_sm72");
+        k.dspark_attn_batched_i8 = try m[4].function("tf_lfm3_dspark_attn_batched_i8_sm72");
         k.dspark_markov_score_i8 = try m[4].function("tf_lfm3_dspark_markov_score_i8");
         k.dspark_markov_score_bf16 = try m[4].function("tf_lfm3_dspark_markov_score_bf16");
         k.dspark_markov_finish = try m[4].function("tf_lfm3_dspark_markov_finish");
         k.v_rms = try m[4].function("tf_lfm3v_rms");
         k.v_add = try m[4].function("tf_lfm3v_add");
         k.v_conv3x3 = try m[4].function("tf_lfm3v_conv3x3");
+        k.v_conv3x3_quant_i8 = try m[4].function("tf_lfm3v_conv3x3_quant_i8");
         k.v_qk_rope = try m[4].function("tf_lfm3v_qk_axial_rope");
+        k.v_qk_rope_packed = try m[4].function("tf_lfm3v_qk_axial_rope_packed");
         k.v_attn = try m[4].function("tf_lfm3v_attention");
+        k.v_attn_packed = try m[4].function("tf_lfm3v_attention_packed");
         k.v_layer_norm = try m[4].function("tf_lfm3v_layer_norm");
         k.v_layer_norm_quant_i8 = try m[4].function("tf_lfm3v_layer_norm_quant_i8");
+        k.v_layer_norm_merge4_quant_i8 = try m[4].function("tf_lfm3v_layer_norm_merge4_quant_i8");
         k.v_bias_gelu = try m[4].function("tf_lfm3v_bias_gelu");
         k.v_bias_gelu_quant_i8 = try m[4].function("tf_lfm3v_bias_gelu_quant_i8");
         k.v_bias_add = try m[4].function("tf_lfm3v_bias_add");
@@ -297,6 +319,44 @@ pub const Kernels = struct {
         a.add(pt);
         a.add(@as(i64, @intCast(ps)));
         try go(k.pattn_sm72, s, .{ c.kv_heads, (rows + 1) / 2, 1 }, 256, 0, &a);
+    }
+
+    pub fn kvWriteI8(k: *const Kernels, s: Stream, sg: AttnSegs, kv: u64, rows: usize) !void {
+        if (rows == 0) return;
+        var a: Args = .{};
+        a.add(sg);
+        a.add(kv);
+        a.add(int(rows));
+        try go(k.kv_write_i8, s, .{ rows, 2 * c.kv_heads, 1 }, 32, 0, &a);
+    }
+
+    pub fn promptI8(k: *const Kernels, s: Stream, q: u64, kc: u64, vc: u64, out: u64, p0: usize, rows: usize, pt: u64, ps_bytes: usize) !void {
+        if (rows == 0) return;
+        var a: Args = .{};
+        for ([_]u64{ q, kc, vc, out }) |v| a.add(v);
+        a.add(int(p0));
+        a.add(int(rows));
+        a.add(scale);
+        a.add(pt);
+        a.add(@as(i64, @intCast(ps_bytes)));
+        try go(k.pattn_i8_sm72, s, .{ c.kv_heads, (rows + 1) / 2, 1 }, 256, 0, &a);
+    }
+
+    pub fn attendI8(k: *const Kernels, s: Stream, sg: AttnSegs, q: u64, po: u64, pm: u64, pl: u64, out: u64, rows: usize, n_splits: usize) !void {
+        if (rows == 0) return;
+        const splits = @max(@as(usize, 1), n_splits);
+        var a: Args = .{};
+        a.add(sg);
+        for ([_]u64{ q, po, pm, pl, if (splits == 1) out else 0 }) |v| a.add(v);
+        a.add(int(splits));
+        a.add(scale);
+        try go(k.decode_i8_chunk, s, .{ rows, c.kv_heads, splits }, 128, 0, &a);
+        if (splits > 1) {
+            var b: Args = .{};
+            for ([_]u64{ po, pm, pl, out }) |v| b.add(v);
+            b.add(int(splits));
+            try go(k.decode_i8_merge, s, .{ rows, c.query_heads, 1 }, 128, 0, &b);
+        }
     }
 
     pub fn slidingPrompt(k: *const Kernels, s: Stream, q: u64, kc: u64, vc: u64, out: u64, p0: usize, rows: usize, ring_len: usize) !void {
@@ -510,6 +570,45 @@ pub const Kernels = struct {
         try go(k.dspark_kv_write, s, .{ rows, 1, 1 }, 64, 0, &a);
     }
 
+    pub fn dsparkKvWriteI8(k: *const Kernels, s: Stream, kv_in: u64, kc: u64, vc: u64, start_pos: usize, rows: usize) !void {
+        if (rows == 0) return;
+        var a: Args = .{};
+        for ([_]u64{ kv_in, kc, vc }) |v| a.add(v);
+        a.add(int(start_pos));
+        a.add(int(rows));
+        try go(k.dspark_kv_write_i8, s, .{ rows, 2 * c.kv_heads, 1 }, 32, 0, &a);
+    }
+
+    pub fn dsparkAttnBatched(
+        k: *const Kernels,
+        s: Stream,
+        q: u64,
+        kc_ptrs: u64,
+        vc_ptrs: u64,
+        k_blk: u64,
+        v_blk: u64,
+        out: u64,
+        anchor_pos_arr: u64,
+        blk_kv_stride: usize,
+        block_size: usize,
+        n_streams: usize,
+        win: usize,
+        ring_len: usize,
+        is_causal: bool,
+        kv_i8: bool,
+    ) !void {
+        var a: Args = .{};
+        for ([_]u64{ q, kc_ptrs, vc_ptrs, k_blk, v_blk, out, anchor_pos_arr }) |v| a.add(v);
+        a.add(int(blk_kv_stride));
+        a.add(int(block_size));
+        a.add(int(win));
+        a.add(int(ring_len));
+        a.add(@as(c_int, @intFromBool(is_causal)));
+        a.add(scale);
+        const fn_ptr = if (kv_i8) k.dspark_attn_batched_i8 else k.dspark_attn_batched;
+        try go(fn_ptr, s, .{ c.kv_heads, block_size, n_streams }, 128, 0, &a);
+    }
+
     pub fn dsparkAttn(
         k: *const Kernels,
         s: Stream,
@@ -551,6 +650,9 @@ pub const Kernels = struct {
         rank: usize,
         part_val: u64,
         part_id: u64,
+        n_streams: usize,
+        block_size: usize,
+        walk_stride: usize,
     ) !void {
         var a: Args = .{};
         for ([_]u64{ base_logits, w2_i8, w2_scale, w1_bf16, walk_ids }) |v| a.add(v);
@@ -559,7 +661,9 @@ pub const Kernels = struct {
         a.add(int(rank));
         a.add(part_val);
         a.add(part_id);
-        try go(k.dspark_markov_score_i8, s, .{ 128, 1, 1 }, 256, 0, &a);
+        a.add(int(block_size));
+        a.add(int(walk_stride));
+        try go(k.dspark_markov_score_i8, s, .{ 128, n_streams, 1 }, 256, 0, &a);
     }
 
     pub fn dsparkMarkovScoreBf16(
@@ -574,6 +678,9 @@ pub const Kernels = struct {
         rank: usize,
         part_val: u64,
         part_id: u64,
+        n_streams: usize,
+        block_size: usize,
+        walk_stride: usize,
     ) !void {
         var a: Args = .{};
         for ([_]u64{ base_logits, w2_bf16, w1_bf16, walk_ids }) |v| a.add(v);
@@ -582,7 +689,9 @@ pub const Kernels = struct {
         a.add(int(rank));
         a.add(part_val);
         a.add(part_id);
-        try go(k.dspark_markov_score_bf16, s, .{ 128, 1, 1 }, 256, 0, &a);
+        a.add(int(block_size));
+        a.add(int(walk_stride));
+        try go(k.dspark_markov_score_bf16, s, .{ 128, n_streams, 1 }, 256, 0, &a);
     }
 
     pub fn dsparkMarkovFinish(
@@ -601,6 +710,10 @@ pub const Kernels = struct {
         step: usize,
         hidden: usize,
         rank: usize,
+        n_streams: usize,
+        block_size: usize,
+        walk_stride: usize,
+        prob_stride: usize,
     ) !void {
         var a: Args = .{};
         for ([_]u64{ part_val, part_id }) |v| a.add(v);
@@ -612,7 +725,10 @@ pub const Kernels = struct {
         a.add(int(step));
         a.add(int(hidden));
         a.add(int(rank));
-        try go(k.dspark_markov_finish, s, .{ 1, 1, 1 }, 128, 0, &a);
+        a.add(int(block_size));
+        a.add(int(walk_stride));
+        a.add(int(prob_stride));
+        try go(k.dspark_markov_finish, s, .{ n_streams, 1, 1 }, 128, 0, &a);
     }
 
     pub fn visionRms(k: *const Kernels, s: Stream, x: u64, w: u64, y: u64, rows: usize) !void {
@@ -638,6 +754,17 @@ pub const Kernels = struct {
         try go(k.v_conv3x3, s, .{ 1024 / 256, patches, 1 }, 256, 0, &a);
     }
 
+    pub fn visionConv3x3QuantI8(k: *const Kernels, s: Stream, bcx: u64, spatial_w: u64, scratch: u64, gh: u32, gw: u32, patches: usize) !void {
+        if (patches == 0) return;
+        const out_i8 = scratch;
+        const out_scale = scratch + align256(patches * 1024);
+        var a: Args = .{};
+        for ([_]u64{ bcx, spatial_w, out_i8, out_scale }) |v| a.add(v);
+        a.add(gh);
+        a.add(gw);
+        try go(k.v_conv3x3_quant_i8, s, .{ patches, 1, 1 }, 256, 0, &a);
+    }
+
     pub fn visionQkRope(k: *const Kernels, s: Stream, q: u64, k_buf: u64, q_norm: u64, k_norm: u64, gw: u32, patches: usize) !void {
         var a: Args = .{};
         for ([_]u64{ q, k_buf, q_norm, k_norm }) |v| a.add(v);
@@ -645,11 +772,28 @@ pub const Kernels = struct {
         try go(k.v_qk_rope, s, .{ 24, patches, 1 }, 32, 0, &a);
     }
 
+    pub fn visionQkRopePacked(k: *const Kernels, s: Stream, qkv: u64, q_norm: u64, k_norm: u64, gw: u32, patches: usize) !void {
+        if (patches == 0) return;
+        var a: Args = .{};
+        for ([_]u64{ qkv, q_norm, k_norm }) |v| a.add(v);
+        a.add(gw);
+        try go(k.v_qk_rope_packed, s, .{ 24, patches, 1 }, 32, 0, &a);
+    }
+
     pub fn visionAttention(k: *const Kernels, s: Stream, q: u64, k_buf: u64, v_buf: u64, y: u64, patches: u32) !void {
         var a: Args = .{};
         for ([_]u64{ q, k_buf, v_buf, y }) |v| a.add(v);
         a.add(patches);
         try go(k.v_attn, s, .{ 8, (@as(usize, patches) + 3) / 4, 1 }, 256, 0, &a);
+    }
+
+    pub fn visionAttentionPacked(k: *const Kernels, s: Stream, qkv: u64, y: u64, patches: u32) !void {
+        if (patches == 0) return;
+        var a: Args = .{};
+        a.add(qkv);
+        a.add(y);
+        a.add(patches);
+        try go(k.v_attn_packed, s, .{ 8, (@as(usize, patches) + 3) / 4, 1 }, 256, 0, &a);
     }
 
     pub fn visionLayerNorm(k: *const Kernels, s: Stream, x: u64, w: u64, b: u64, y: u64, rows: usize) !void {
@@ -666,6 +810,16 @@ pub const Kernels = struct {
         for ([_]u64{ x, w, b, out_i8, out_scale }) |v| a.add(v);
         a.add(int(rows));
         try go(k.v_layer_norm_quant_i8, s, .{ rows, 1, 1 }, 256, 0, &a);
+    }
+
+    pub fn visionLayerNormMerge4QuantI8(k: *const Kernels, s: Stream, h: u64, r_opt: ?u64, w: u64, b: u64, scratch: u64, tokens: usize) !void {
+        if (tokens == 0) return;
+        const out_i8 = scratch;
+        const out_scale = scratch + align256(tokens * 4096);
+        var a: Args = .{};
+        for ([_]u64{ h, r_opt orelse 0, w, b, out_i8, out_scale }) |v| a.add(v);
+        a.add(int(tokens));
+        try go(k.v_layer_norm_merge4_quant_i8, s, .{ tokens, 1, 1 }, 256, 0, &a);
     }
 
     pub fn visionBiasGelu(k: *const Kernels, s: Stream, x: u64, b: u64, rows: usize, cols: usize) !void {

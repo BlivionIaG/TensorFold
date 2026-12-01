@@ -177,16 +177,26 @@ const Pass = struct {
                 sg.row0[j] = @intCast(rows);
                 rows += ch.tokens.len;
             }
-            sg.ps = mdl.page_elems;
+            sg.ps = if (m.kv_i8) @intCast(m.pageBytes()) else mdl.page_elems;
             sg.n = @intCast(group.len);
-            try p.k.kvWrite(p.s, sg, x.kv + row0 * 2 * mdl.kv_width * 2, rows);
+            const kv_in = x.kv + row0 * 2 * mdl.kv_width * 2;
             const qa = x.q + row0 * c.hidden * 2;
             const ya = x.att + row0 * c.hidden * 2;
-            if (p.prompt) {
-                try p.k.prompt(p.s, qa, kc, vc, ya, group[0].p0, rows, m.tableOf(group[0].slot), mdl.page_elems);
+            if (m.kv_i8) {
+                try p.k.kvWriteI8(p.s, sg, kv_in, rows);
+                if (p.prompt) {
+                    try p.k.promptI8(p.s, qa, kc, vc, ya, group[0].p0, rows, m.tableOf(group[0].slot), m.pageBytes());
+                } else {
+                    try p.k.attendI8(p.s, sg, qa, x.po, x.pm, x.pl, ya, rows, m.decodeSplits());
+                }
             } else {
-                const xa = x.xs + row0 * (c.hidden / 64) * 4;
-                try p.k.attend(p.s, sg, qa, x.po, x.pm, x.pl, ya, xa, rows, m.chunks(), m.chunkBlocks());
+                try p.k.kvWrite(p.s, sg, kv_in, rows);
+                if (p.prompt) {
+                    try p.k.prompt(p.s, qa, kc, vc, ya, group[0].p0, rows, m.tableOf(group[0].slot), mdl.page_elems);
+                } else {
+                    const xa = x.xs + row0 * (c.hidden / 64) * 4;
+                    try p.k.attend(p.s, sg, qa, x.po, x.pm, x.pl, ya, xa, rows, m.chunks(), m.chunkBlocks());
+                }
             }
             row0 += rows;
         }

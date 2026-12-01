@@ -25,9 +25,13 @@ pub const q_heads: usize = 16;
 pub const kv_heads: usize = 4;
 pub const head_dim: usize = 128;
 pub const kv_width: usize = kv_heads * head_dim;
+pub const kv_row_bytes_i8: usize = kv_width + kv_heads * 4;
 pub const sliding_window: usize = 256;
 pub const sliding_ring: usize = 512;
 pub const absorb_chunk: usize = 64;
+pub const max_batch: usize = 16;
+pub const initial_full_cap: usize = 8192;
+pub const pool_max_full_cap: usize = 32768;
 const markov_parts: usize = 128;
 
 const prior = [_]f64{ 0.80, 0.72, 0.64, 0.56, 0.48, 0.40, 0.32, 0.25 };
@@ -395,48 +399,107 @@ const LayerCache = struct {
 };
 
 const Context = struct {
-    buf: DeviceBuffer,
+    ring_buf: DeviceBuffer,
+    full_buf: DeviceBuffer,
     layers: [draft_layers]LayerCache,
+    full_layer: usize,
+    full_cap: usize,
+    max_cap: usize,
+    kv_i8: bool,
     end: u64 = 0,
     held: [max_block]u32 = undefined,
     probs: [max_block]f32 = @splat(0),
     count: usize = 0,
 
-    fn init(d: *const cuda.Driver, sliding: [draft_layers]bool, max_ctx: usize) !Context {
-        const cap = max_ctx + max_block;
-        var total: usize = 0;
-        for (sliding) |sl| {
-            const len = if (sl) sliding_ring else cap;
-            total += align256(len * kv_width * 2) * 2;
+    fn fullRowBytes(kv_i8: bool) usize {
+        return if (kv_i8) kv_row_bytes_i8 else kv_width * 2;
+    }
+
+    fn init(d: *const cuda.Driver, sliding: [draft_layers]bool, max_ctx: usize, kv_i8: bool) !Context {
+        const max_cap = max_ctx + max_block;
+        var ring_total: usize = 0;
+        var full_layer: usize = 0;
+        var has_full = false;
+        for (sliding, 0..) |sl, idx| {
+            if (sl) {
+                ring_total += align256(sliding_ring * kv_width * 2) * 2;
+            } else {
+                full_layer = idx;
+                has_full = true;
+            }
         }
-        var buf = try DeviceBuffer.alloc(d, total);
-        errdefer buf.free();
-        try buf.fill8(0, null);
+        var ring_buf = try DeviceBuffer.alloc(d, @max(ring_total, 256));
+        errdefer ring_buf.free();
+
+        const full_cap = if (has_full) @min(max_cap, initial_full_cap) else 0;
+        const full_half = if (has_full) align256(full_cap * fullRowBytes(kv_i8)) else 0;
+        var full_buf: DeviceBuffer = if (has_full)
+            try DeviceBuffer.alloc(d, full_half * 2)
+        else
+            .{ .d = d, .ptr = 0, .len = 0, .borrowed = true };
+        errdefer if (has_full) full_buf.free();
+
         var layers: [draft_layers]LayerCache = undefined;
-        var at: usize = buf.ptr;
+        var ring_at: u64 = ring_buf.ptr;
+        const ring_half = align256(sliding_ring * kv_width * 2);
         for (sliding, &layers) |sl, *lc| {
-            const len = if (sl) sliding_ring else cap;
-            const half = align256(len * kv_width * 2);
-            lc.* = .{
-                .kc = at,
-                .vc = at + half,
-                .ring_len = if (sl) sliding_ring else 0,
-            };
-            at += half * 2;
+            if (sl) {
+                lc.* = .{ .kc = ring_at, .vc = ring_at + ring_half, .ring_len = sliding_ring };
+                ring_at += ring_half * 2;
+            } else {
+                lc.* = .{ .kc = full_buf.ptr, .vc = full_buf.ptr + full_half, .ring_len = 0 };
+            }
         }
-        return .{ .buf = buf, .layers = layers };
+        return .{
+            .ring_buf = ring_buf,
+            .full_buf = full_buf,
+            .layers = layers,
+            .full_layer = full_layer,
+            .full_cap = full_cap,
+            .max_cap = max_cap,
+            .kv_i8 = kv_i8,
+        };
+    }
+
+    fn ensureCap(ctx: *Context, d: *const cuda.Driver, s: cuda.Stream, need_rows: usize) !void {
+        if (ctx.full_cap == 0 or need_rows <= ctx.full_cap) return;
+        if (need_rows > ctx.max_cap) return error.PastContext;
+        var new_cap = ctx.full_cap;
+        while (new_cap < need_rows) new_cap = @min(ctx.max_cap, new_cap * 2);
+        const r_bytes = fullRowBytes(ctx.kv_i8);
+        const new_half = align256(new_cap * r_bytes);
+        var new_buf = try DeviceBuffer.alloc(d, new_half * 2);
+        errdefer new_buf.free();
+
+        const used_rows = @min(@as(usize, @intCast(ctx.end)), ctx.full_cap);
+        if (used_rows > 0) {
+            const copy_bytes = used_rows * r_bytes;
+            const lc = ctx.layers[ctx.full_layer];
+            try d.check(d.api.cuMemcpyDtoDAsync_v2(new_buf.ptr, lc.kc, copy_bytes, s.handle), "cuMemcpyDtoDAsync");
+            try d.check(d.api.cuMemcpyDtoDAsync_v2(new_buf.ptr + new_half, lc.vc, copy_bytes, s.handle), "cuMemcpyDtoDAsync");
+            try s.synchronize();
+        }
+        ctx.full_buf.free();
+        ctx.full_buf = new_buf;
+        ctx.full_cap = new_cap;
+        ctx.layers[ctx.full_layer].kc = new_buf.ptr;
+        ctx.layers[ctx.full_layer].vc = new_buf.ptr + new_half;
     }
 
     fn deinit(ctx: *Context) void {
-        ctx.buf.free();
+        ctx.ring_buf.free();
+        if (!ctx.full_buf.borrowed) ctx.full_buf.free();
     }
 
-    fn streamBytes(sliding: [draft_layers]bool, max_ctx: usize) usize {
+    fn streamBytes(sliding: [draft_layers]bool, max_ctx: usize, kv_i8: bool) usize {
         const cap = max_ctx + max_block;
         var total: usize = 0;
         for (sliding) |sl| {
-            const len = if (sl) sliding_ring else cap;
-            total += align256(len * kv_width * 2) * 2;
+            if (sl) {
+                total += align256(sliding_ring * kv_width * 2) * 2;
+            } else {
+                total += align256(cap * fullRowBytes(kv_i8)) * 2;
+            }
         }
         return total;
     }
@@ -453,6 +516,7 @@ pub const Drafter = struct {
     context_cap: usize,
     depth: u32,
     plain_guard: bool,
+    kv_i8: bool,
     scratch: DeviceBuffer,
     // Pointers inside `scratch`
     ctx_fc: u64,
@@ -477,7 +541,11 @@ pub const Drafter = struct {
     part_id: u64,
     walk_ids: u64,
     probs_dev: u64,
+    base_kc_ptrs: u64,
+    base_vc_ptrs: u64,
+    anchor_pos_dev: u64,
     entries: std.AutoHashMapUnmanaged(*Stream, *Context) = .empty,
+    free_contexts: std.ArrayList(*Context) = .empty,
 
     fn depthFromEnv(default_depth: u32) u32 {
         const p = std.c.getenv("TF_DSPARK_DEPTH") orelse return default_depth;
@@ -502,30 +570,37 @@ pub const Drafter = struct {
         errdefer w.deinit();
 
         const ac = absorb_chunk;
-        const bs = max_block;
+        const mb = max_batch * max_block;
+        const hi2_sz = @max(
+            align256(ac * num_taps * hidden) + align256(ac * 4),
+            align256(mb * inter) + align256(mb * 4),
+        );
         const sizes = .{
             align256(ac * hidden * 2), // ctx_fc
             align256(ac * hidden * 2), // ctx_h
             align256(ac * 4), // ctx_pos
             align256(ac * 2 * kv_width * 2), // ctx_kv
             align256(ac * 2 * kv_width * 2), // ctx_kv_out
-            align256(bs * 4), // blk_ids
-            align256(bs * 4), // blk_pos
-            align256(bs * hidden * 2), // blk_h
-            align256(bs * hidden * 2), // blk_r
-            align256(bs * (q_heads * head_dim + 2 * kv_width) * 2), // blk_qkv
-            align256(bs * hidden * 2), // blk_q
-            align256(bs * 2 * kv_width * 2), // blk_kv
-            align256(bs * hidden * 2), // blk_att
-            align256(bs * 2 * inter * 2), // blk_gu
-            align256(bs * inter * 2), // blk_y
-            align256(bs * hidden * 2), // blk_h_out
-            align256(bs * draft_vocab * 2), // blk_logits
-            align256(ac * num_taps * hidden) + align256(ac * 4), // hi2_scratch (max ac*8192 = 512KB)
-            align256(markov_parts * 4), // part_val
-            align256(markov_parts * 4), // part_id
-            align256((max_block + 1) * 4), // walk_ids
-            align256(max_block * 4), // probs_dev
+            align256(mb * 4), // blk_ids
+            align256(mb * 4), // blk_pos
+            align256(mb * hidden * 2), // blk_h
+            align256(mb * hidden * 2), // blk_r
+            align256(mb * (q_heads * head_dim + 2 * kv_width) * 2), // blk_qkv
+            align256(mb * hidden * 2), // blk_q
+            align256(mb * 2 * kv_width * 2), // blk_kv
+            align256(mb * hidden * 2), // blk_att
+            align256(mb * 2 * inter * 2), // blk_gu
+            align256(mb * inter * 2), // blk_y
+            align256(mb * hidden * 2), // blk_h_out
+            align256(mb * draft_vocab * 2), // blk_logits
+            hi2_sz, // hi2_scratch
+            align256(max_batch * markov_parts * 4), // part_val
+            align256(max_batch * markov_parts * 4), // part_id
+            align256(max_batch * (max_block + 1) * 4), // walk_ids
+            align256(max_batch * max_block * 4), // probs_dev
+            align256(draft_layers * max_batch * 8), // base_kc_ptrs
+            align256(draft_layers * max_batch * 8), // base_vc_ptrs
+            align256(max_batch * 4), // anchor_pos_dev
         };
         var total: usize = 0;
         inline for (sizes) |sz| total += sz;
@@ -554,6 +629,7 @@ pub const Drafter = struct {
             .context_cap = context_cap,
             .depth = depthFromEnv(w.c.block_size),
             .plain_guard = envBool("TF_DSPARK_PLAIN_GUARD", false),
+            .kv_i8 = target_m.kv_i8,
             .scratch = scratch,
             .ctx_fc = nextPtr(&at, sizes[0]),
             .ctx_h = nextPtr(&at, sizes[1]),
@@ -577,6 +653,9 @@ pub const Drafter = struct {
             .part_id = nextPtr(&at, sizes[19]),
             .walk_ids = nextPtr(&at, sizes[20]),
             .probs_dev = nextPtr(&at, sizes[21]),
+            .base_kc_ptrs = nextPtr(&at, sizes[22]),
+            .base_vc_ptrs = nextPtr(&at, sizes[23]),
+            .anchor_pos_dev = nextPtr(&at, sizes[24]),
         };
         if (!@import("builtin").is_test) {
             std.log.info(
@@ -596,6 +675,11 @@ pub const Drafter = struct {
             dr_p.gpa.destroy(e.*);
         }
         dr_p.entries.deinit(dr_p.gpa);
+        for (dr_p.free_contexts.items) |c| {
+            c.deinit();
+            dr_p.gpa.destroy(c);
+        }
+        dr_p.free_contexts.deinit(dr_p.gpa);
         dr_p.scratch.free();
         dr_p.w.deinit();
         dr_p.gpa.destroy(dr_p);
@@ -639,6 +723,7 @@ pub const Drafter = struct {
     }
 
     fn absorbOne(dr_p: *Drafter, ctx: *Context, taps_buf: u64, start_pos: u64, rows: usize) !void {
+        try ctx.ensureCap(dr_p.d, dr_p.s, @intCast(start_pos + rows));
         const use_i8 = dr_p.w.fc == .hi2_i8;
         const tap_row_bytes = num_taps * hidden * 2;
         var off: usize = 0;
@@ -665,173 +750,221 @@ pub const Drafter = struct {
                 try dr_p.projectPre(dr_p.ctx_h, l.kv, dr_p.ctx_kv, n);
                 const shape: cuda.qk_rows.Shape = .{ .norms = null, .norm_k = l.k_norm, .norms_bf16 = true, .inv = dr_p.w.rope_inv, .rot = head_dim, .eps = dr_p.w.c.eps, .round = true };
                 try dr_p.k.qk.rowsFrom(dr_p.s, src, .{ .h = 0, .hk = kv_heads, .dim = head_dim }, shape, dr_p.ctx_pos, null, out_qk, n);
-                try dr_p.k.dsparkKvWrite(dr_p.s, dr_p.ctx_kv_out, lc.kc, lc.vc, p0, n, lc.ring_len);
+                if (!l.sliding and dr_p.kv_i8) {
+                    try dr_p.k.dsparkKvWriteI8(dr_p.s, dr_p.ctx_kv_out, lc.kc, lc.vc, p0, n);
+                } else {
+                    try dr_p.k.dsparkKvWrite(dr_p.s, dr_p.ctx_kv_out, lc.kc, lc.vc, p0, n, lc.ring_len);
+                }
             }
             off += n;
         }
         ctx.end = start_pos + rows;
     }
 
-    fn holdOne(dr_p: *Drafter, ctx: *Context, pending: u32, want_depth: u32) !void {
+    fn holdMany(dr_p: *Drafter, items: []const dr.Hold) !void {
         const bs = dr_p.w.c.block_size;
         const use_i8 = dr_p.w.lm_head == .hi2_i8;
-        const anchor_pos: usize = @intCast(ctx.end);
-        var ids_buf: [max_block]i32 = undefined;
-        var pos_buf: [max_block]i32 = undefined;
-        ids_buf[0] = @intCast(pending);
-        pos_buf[0] = @intCast(anchor_pos);
-        for (1..bs) |j| {
-            ids_buf[j] = @intCast(dr_p.w.c.mask_token_id);
-            pos_buf[j] = @intCast(anchor_pos + j);
-        }
-        try cuda.copy_source.enqueue(dr_p.d, dr_p.blk_ids, std.mem.sliceAsBytes(ids_buf[0..bs]), dr_p.s);
-        try cuda.copy_source.enqueue(dr_p.d, dr_p.blk_pos, std.mem.sliceAsBytes(pos_buf[0..bs]), dr_p.s);
+        const walk_stride = max_block + 1;
 
-        if (dr_p.target_w.embed_affine) |e| {
-            try dr_p.k.embed.affine4(dr_p.s, dr_p.blk_ids, e[0], e[1], e[2], dr_p.blk_h, bs, hidden);
-        } else {
-            try dr_p.k.embed.bf16(dr_p.s, dr_p.blk_ids, dr_p.target_w.embed, dr_p.blk_h, bs, hidden);
-        }
+        var start_idx: usize = 0;
+        while (start_idx < items.len) {
+            const chunk = items[start_idx..@min(items.len, start_idx + max_batch)];
+            const batch = chunk.len;
+            start_idx += batch;
 
-        const scale_p = dr_p.hi2_scratch + align256(bs * hidden);
-        const qk_ld: i64 = @intCast(q_heads * head_dim + 2 * kv_width);
-        const dh: i64 = head_dim;
-        const q_off = q_heads * head_dim * 2;
-        const src: cuda.qk_rows.Src = .{
-            .q = dr_p.blk_qkv,
-            .q_ld = qk_ld,
-            .q_hs = dh,
-            .k = dr_p.blk_qkv + q_off,
-            .k_ld = qk_ld,
-            .k_hs = dh,
-            .v = dr_p.blk_qkv + q_off + kv_width * 2,
-            .v_ld = qk_ld,
-            .v_hs = dh,
-        };
-        const qk_out: cuda.qk_rows.Out = .{ .q = dr_p.blk_q, .k = dr_p.blk_kv, .v = dr_p.blk_kv + kv_width * 2, .kv_ld = 2 * kv_width };
+            var ctxs: [max_batch]*Context = undefined;
+            var anchors_host: [max_batch]i32 = undefined;
+            var ids_host: [max_batch * max_block]i32 = undefined;
+            var pos_host: [max_batch * max_block]i32 = undefined;
+            var kc_ptrs_host: [draft_layers * max_batch]u64 = undefined;
+            var vc_ptrs_host: [draft_layers * max_batch]u64 = undefined;
+            var walk_host: [max_batch * (max_block + 1)]i32 = @splat(0);
+            var max_depth: u32 = 0;
 
-        var r_in: ?u64 = null;
-        for (dr_p.w.layers, ctx.layers) |l, lc| {
-            // Standard residual (post_w == null): add previous block's residual r_in into blk_h, norm with l.in_norm
+            for (chunk, 0..) |item, b| {
+                const ctx = dr_p.entries.get(item.stream) orelse return error.DraftStreamUnknown;
+                if (item.lanes != null or item.depth == 0 or item.depth > dr_p.depth or item.position != ctx.end + 1)
+                    return error.DSparkHoldGeometry;
+                ctxs[b] = ctx;
+                const anchor_pos: usize = @intCast(ctx.end);
+                anchors_host[b] = @intCast(anchor_pos);
+                ids_host[b * bs] = @intCast(item.pending);
+                pos_host[b * bs] = @intCast(anchor_pos);
+                for (1..bs) |j| {
+                    ids_host[b * bs + j] = @intCast(dr_p.w.c.mask_token_id);
+                    pos_host[b * bs + j] = @intCast(anchor_pos + j);
+                }
+                for (0..draft_layers) |li| {
+                    kc_ptrs_host[li * batch + b] = ctx.layers[li].kc;
+                    vc_ptrs_host[li * batch + b] = ctx.layers[li].vc;
+                }
+                walk_host[b * walk_stride] = @intCast(item.pending);
+                if (item.depth > max_depth) max_depth = item.depth;
+            }
+
+            const total_rows = batch * bs;
+            try cuda.copy_source.enqueue(dr_p.d, dr_p.blk_ids, std.mem.sliceAsBytes(ids_host[0..total_rows]), dr_p.s);
+            try cuda.copy_source.enqueue(dr_p.d, dr_p.blk_pos, std.mem.sliceAsBytes(pos_host[0..total_rows]), dr_p.s);
+            try cuda.copy_source.enqueue(dr_p.d, dr_p.anchor_pos_dev, std.mem.sliceAsBytes(anchors_host[0..batch]), dr_p.s);
+            try cuda.copy_source.enqueue(dr_p.d, dr_p.base_kc_ptrs, std.mem.sliceAsBytes(kc_ptrs_host[0 .. draft_layers * batch]), dr_p.s);
+            try cuda.copy_source.enqueue(dr_p.d, dr_p.base_vc_ptrs, std.mem.sliceAsBytes(vc_ptrs_host[0 .. draft_layers * batch]), dr_p.s);
+            try cuda.copy_source.enqueue(dr_p.d, dr_p.walk_ids, std.mem.sliceAsBytes(walk_host[0 .. batch * walk_stride]), dr_p.s);
+
+            if (dr_p.target_w.embed_affine) |e| {
+                try dr_p.k.embed.affine4(dr_p.s, dr_p.blk_ids, e[0], e[1], e[2], dr_p.blk_h, total_rows, hidden);
+            } else {
+                try dr_p.k.embed.bf16(dr_p.s, dr_p.blk_ids, dr_p.target_w.embed, dr_p.blk_h, total_rows, hidden);
+            }
+
+            const scale_p = dr_p.hi2_scratch + align256(total_rows * hidden);
+            const qk_ld: i64 = @intCast(q_heads * head_dim + 2 * kv_width);
+            const dh: i64 = head_dim;
+            const q_off = q_heads * head_dim * 2;
+            const src: cuda.qk_rows.Src = .{
+                .q = dr_p.blk_qkv,
+                .q_ld = qk_ld,
+                .q_hs = dh,
+                .k = dr_p.blk_qkv + q_off,
+                .k_ld = qk_ld,
+                .k_hs = dh,
+                .v = dr_p.blk_qkv + q_off + kv_width * 2,
+                .v_ld = qk_ld,
+                .v_hs = dh,
+            };
+            const qk_out: cuda.qk_rows.Out = .{ .q = dr_p.blk_q, .k = dr_p.blk_kv, .v = dr_p.blk_kv + kv_width * 2, .kv_ld = 2 * kv_width };
+
+            var r_in: ?u64 = null;
+            for (dr_p.w.layers, 0..) |l, li| {
+                try dr_p.k.addRmsQuantI8(
+                    dr_p.s,
+                    r_in,
+                    dr_p.blk_h,
+                    null,
+                    l.in_norm,
+                    if (use_i8) null else dr_p.ctx_h,
+                    if (use_i8) dr_p.hi2_scratch else null,
+                    if (use_i8) scale_p else null,
+                    null,
+                    0,
+                    0,
+                    total_rows,
+                    hidden,
+                    dr_p.w.c.eps,
+                );
+                try dr_p.projectPre(dr_p.ctx_h, l.qkv, dr_p.blk_qkv, total_rows);
+                const shape: cuda.qk_rows.Shape = .{ .norms = l.norms, .norms_bf16 = true, .inv = dr_p.w.rope_inv, .rot = head_dim, .eps = dr_p.w.c.eps, .round = true };
+                try dr_p.k.qk.rowsFrom(dr_p.s, src, .{ .h = q_heads, .hk = kv_heads, .dim = head_dim }, shape, dr_p.blk_pos, null, qk_out, total_rows);
+                try dr_p.k.dsparkAttnBatched(
+                    dr_p.s,
+                    dr_p.blk_q,
+                    dr_p.base_kc_ptrs + li * batch * 8,
+                    dr_p.base_vc_ptrs + li * batch * 8,
+                    dr_p.blk_kv,
+                    dr_p.blk_kv + kv_width * 2,
+                    dr_p.blk_att,
+                    dr_p.anchor_pos_dev,
+                    2 * kv_width,
+                    bs,
+                    batch,
+                    if (l.sliding) sliding_window else 0,
+                    if (l.sliding) sliding_ring else 0,
+                    l.sliding,
+                    (!l.sliding) and dr_p.kv_i8,
+                );
+                try dr_p.project(dr_p.blk_att, l.o, dr_p.blk_r, total_rows);
+                try dr_p.k.addRmsQuantI8(
+                    dr_p.s,
+                    dr_p.blk_r,
+                    dr_p.blk_h,
+                    null,
+                    l.post_norm,
+                    if (use_i8) null else dr_p.ctx_h,
+                    if (use_i8) dr_p.hi2_scratch else null,
+                    if (use_i8) scale_p else null,
+                    null,
+                    0,
+                    0,
+                    total_rows,
+                    hidden,
+                    dr_p.w.c.eps,
+                );
+                try dr_p.projectPre(dr_p.ctx_h, l.gate_up, dr_p.blk_gu, total_rows);
+                if (use_i8) {
+                    try dr_p.k.siluMulQuantI8(dr_p.s, dr_p.blk_gu, dr_p.hi2_scratch, total_rows, inter);
+                    try dr_p.projectPre(dr_p.blk_r, l.down, dr_p.blk_r, total_rows);
+                } else {
+                    try dr_p.k.siluMul(dr_p.s, dr_p.blk_gu, dr_p.blk_y, total_rows, inter);
+                    try dr_p.project(dr_p.blk_y, l.down, dr_p.blk_r, total_rows);
+                }
+                r_in = dr_p.blk_r;
+            }
+
             try dr_p.k.addRmsQuantI8(
                 dr_p.s,
                 r_in,
                 dr_p.blk_h,
                 null,
-                l.in_norm,
-                if (use_i8) null else dr_p.ctx_h,
+                dr_p.w.norm,
+                dr_p.blk_h_out,
                 if (use_i8) dr_p.hi2_scratch else null,
                 if (use_i8) scale_p else null,
                 null,
                 0,
                 0,
-                bs,
+                total_rows,
                 hidden,
                 dr_p.w.c.eps,
             );
-            try dr_p.projectPre(dr_p.ctx_h, l.qkv, dr_p.blk_qkv, bs);
-            const shape: cuda.qk_rows.Shape = .{ .norms = l.norms, .norms_bf16 = true, .inv = dr_p.w.rope_inv, .rot = head_dim, .eps = dr_p.w.c.eps, .round = true };
-            try dr_p.k.qk.rowsFrom(dr_p.s, src, .{ .h = q_heads, .hk = kv_heads, .dim = head_dim }, shape, dr_p.blk_pos, null, qk_out, bs);
-            try dr_p.k.dsparkAttn(
-                dr_p.s,
-                dr_p.blk_q,
-                lc.kc,
-                lc.vc,
-                dr_p.blk_kv,
-                dr_p.blk_kv + kv_width * 2,
-                dr_p.blk_att,
-                2 * kv_width,
-                anchor_pos,
-                bs,
-                if (l.sliding) sliding_window else 0,
-                lc.ring_len,
-                l.sliding,
-            );
-            try dr_p.project(dr_p.blk_att, l.o, dr_p.blk_r, bs);
-            try dr_p.k.addRmsQuantI8(
-                dr_p.s,
-                dr_p.blk_r,
-                dr_p.blk_h,
-                null,
-                l.post_norm,
-                if (use_i8) null else dr_p.ctx_h,
-                if (use_i8) dr_p.hi2_scratch else null,
-                if (use_i8) scale_p else null,
-                null,
-                0,
-                0,
-                bs,
-                hidden,
-                dr_p.w.c.eps,
-            );
-            try dr_p.projectPre(dr_p.ctx_h, l.gate_up, dr_p.blk_gu, bs);
-            if (use_i8) {
-                try dr_p.k.siluMulQuantI8(dr_p.s, dr_p.blk_gu, dr_p.hi2_scratch, bs, inter);
-                try dr_p.projectPre(dr_p.blk_r, l.down, dr_p.blk_r, bs);
-            } else {
-                try dr_p.k.siluMul(dr_p.s, dr_p.blk_gu, dr_p.blk_y, bs, inter);
-                try dr_p.project(dr_p.blk_y, l.down, dr_p.blk_r, bs);
+            try dr_p.projectPre(dr_p.blk_h_out, dr_p.w.lm_head, dr_p.blk_logits, total_rows);
+
+            const probs_ptr: ?u64 = if (dr_p.w.c.has_confidence) dr_p.probs_dev else null;
+            for (0..max_depth) |step| {
+                switch (dr_p.w.markov_w2) {
+                    .hi2_i8 => |w2i| try dr_p.k.dsparkMarkovScoreI8(dr_p.s, dr_p.blk_logits, w2i.w_i8, w2i.scale_f32, dr_p.w.markov_w1, dr_p.walk_ids, step, draft_vocab, markov_rank, dr_p.part_val, dr_p.part_id, batch, bs, walk_stride),
+                    .hi2_bf16 => |w2b| try dr_p.k.dsparkMarkovScoreBf16(dr_p.s, dr_p.blk_logits, w2b.w_bf16, dr_p.w.markov_w1, dr_p.walk_ids, step, draft_vocab, markov_rank, dr_p.part_val, dr_p.part_id, batch, bs, walk_stride),
+                    .q => unreachable,
+                }
+                try dr_p.k.dsparkMarkovFinish(
+                    dr_p.s,
+                    dr_p.part_val,
+                    dr_p.part_id,
+                    markov_parts,
+                    dr_p.w.d2t,
+                    dr_p.blk_h_out,
+                    dr_p.w.markov_w1,
+                    dr_p.w.conf_w,
+                    dr_p.w.conf_b,
+                    dr_p.walk_ids,
+                    probs_ptr,
+                    step,
+                    hidden,
+                    markov_rank,
+                    batch,
+                    bs,
+                    walk_stride,
+                    max_block,
+                );
             }
-            r_in = dr_p.blk_r;
-        }
 
-        // Final norm: save blk_h_out BF16 (for confidence_head) AND quantize for lm_head
-        try dr_p.k.addRmsQuantI8(
-            dr_p.s,
-            r_in,
-            dr_p.blk_h,
-            null,
-            dr_p.w.norm,
-            dr_p.blk_h_out,
-            if (use_i8) dr_p.hi2_scratch else null,
-            if (use_i8) scale_p else null,
-            null,
-            0,
-            0,
-            bs,
-            hidden,
-            dr_p.w.c.eps,
-        );
-        try dr_p.projectPre(dr_p.blk_h_out, dr_p.w.lm_head, dr_p.blk_logits, bs);
-
-        // Sequential Markov walk over steps [0 .. want_depth - 1]
-        var walk_init = [1]i32{@intCast(pending)};
-        try cuda.copy_source.enqueue(dr_p.d, dr_p.walk_ids, std.mem.sliceAsBytes(&walk_init), dr_p.s);
-        const probs_ptr: ?u64 = if (dr_p.w.c.has_confidence) dr_p.probs_dev else null;
-        for (0..want_depth) |step| {
-            switch (dr_p.w.markov_w2) {
-                .hi2_i8 => |w2i| try dr_p.k.dsparkMarkovScoreI8(dr_p.s, dr_p.blk_logits, w2i.w_i8, w2i.scale_f32, dr_p.w.markov_w1, dr_p.walk_ids, step, draft_vocab, markov_rank, dr_p.part_val, dr_p.part_id),
-                .hi2_bf16 => |w2b| try dr_p.k.dsparkMarkovScoreBf16(dr_p.s, dr_p.blk_logits, w2b.w_bf16, dr_p.w.markov_w1, dr_p.walk_ids, step, draft_vocab, markov_rank, dr_p.part_val, dr_p.part_id),
-                .q => unreachable,
+            try dr_p.s.synchronize();
+            var got_walk: [max_batch * (max_block + 1)]i32 = undefined;
+            try (DeviceBuffer{ .d = dr_p.d, .ptr = dr_p.walk_ids, .len = max_batch * walk_stride * 4, .borrowed = true }).download(0, std.mem.sliceAsBytes(got_walk[0 .. batch * walk_stride]));
+            var got_probs: [max_batch * max_block]f32 = undefined;
+            if (dr_p.w.c.has_confidence) {
+                try (DeviceBuffer{ .d = dr_p.d, .ptr = dr_p.probs_dev, .len = max_batch * max_block * 4, .borrowed = true }).download(0, std.mem.sliceAsBytes(got_probs[0 .. batch * max_block]));
             }
-            try dr_p.k.dsparkMarkovFinish(
-                dr_p.s,
-                dr_p.part_val,
-                dr_p.part_id,
-                markov_parts,
-                dr_p.w.d2t,
-                dr_p.blk_h_out + step * hidden * 2,
-                dr_p.w.markov_w1,
-                dr_p.w.conf_w,
-                dr_p.w.conf_b,
-                dr_p.walk_ids,
-                probs_ptr,
-                step,
-                hidden,
-                markov_rank,
-            );
+            for (chunk, ctxs[0..batch], 0..) |item, ctx, b| {
+                const w_off = b * walk_stride;
+                for (ctx.held[0..item.depth], got_walk[w_off + 1 .. w_off + 1 + item.depth]) |*dst, g| {
+                    dst.* = @intCast(g);
+                }
+                if (dr_p.w.c.has_confidence) {
+                    const p_off = b * max_block;
+                    @memcpy(ctx.probs[0..item.depth], got_probs[p_off .. p_off + item.depth]);
+                }
+                ctx.count = item.depth;
+            }
         }
-
-        try dr_p.s.synchronize();
-        var got_walk: [max_block + 1]i32 = undefined;
-        try (DeviceBuffer{ .d = dr_p.d, .ptr = dr_p.walk_ids, .len = (max_block + 1) * 4, .borrowed = true }).download(0, std.mem.sliceAsBytes(got_walk[0 .. want_depth + 1]));
-        for (ctx.held[0..want_depth], got_walk[1 .. want_depth + 1]) |*dst, g| {
-            dst.* = @intCast(g);
-        }
-        if (dr_p.w.c.has_confidence) {
-            try (DeviceBuffer{ .d = dr_p.d, .ptr = dr_p.probs_dev, .len = max_block * 4, .borrowed = true }).download(0, std.mem.sliceAsBytes(ctx.probs[0..want_depth]));
-        }
-        ctx.count = want_depth;
     }
 
     fn tapsFn(ptr: *anyopaque) []const u32 {
@@ -850,17 +983,28 @@ pub const Drafter = struct {
             .chances = dr_p.w.c.has_confidence,
             .copy_first = true,
             .window_costs = &window_costs,
-            .stream_bytes = Context.streamBytes(dr_p.w.c.sliding, dr_p.context_cap),
+            .stream_bytes = Context.streamBytes(dr_p.w.c.sliding, dr_p.context_cap, dr_p.kv_i8),
         };
     }
 
     fn openFn(ptr: *anyopaque, stream: *Stream) anyerror!void {
         const dr_p = cast(ptr);
         if (dr_p.entries.contains(stream)) return error.DSparkStreamAlreadyOpen;
-        const entry = try dr_p.gpa.create(Context);
-        errdefer dr_p.gpa.destroy(entry);
-        entry.* = try Context.init(dr_p.d, dr_p.w.c.sliding, dr_p.context_cap);
-        errdefer entry.deinit();
+        const entry = if (dr_p.free_contexts.items.len > 0) blk: {
+            const c = dr_p.free_contexts.pop().?;
+            c.end = 0;
+            c.count = 0;
+            break :blk c;
+        } else blk: {
+            const c = try dr_p.gpa.create(Context);
+            errdefer dr_p.gpa.destroy(c);
+            c.* = try Context.init(dr_p.d, dr_p.w.c.sliding, dr_p.context_cap, dr_p.kv_i8);
+            break :blk c;
+        };
+        errdefer {
+            entry.deinit();
+            dr_p.gpa.destroy(entry);
+        }
         try dr_p.entries.put(dr_p.gpa, stream, entry);
     }
 
@@ -868,8 +1012,18 @@ pub const Drafter = struct {
         const dr_p = cast(ptr);
         if (dr_p.entries.fetchRemove(stream)) |kv| {
             dr_p.s.synchronize() catch {};
-            kv.value.deinit();
-            dr_p.gpa.destroy(kv.value);
+            const c = kv.value;
+            if (c.full_cap <= pool_max_full_cap and dr_p.free_contexts.items.len < max_batch) {
+                c.end = 0;
+                c.count = 0;
+                dr_p.free_contexts.append(dr_p.gpa, c) catch {
+                    c.deinit();
+                    dr_p.gpa.destroy(c);
+                };
+            } else {
+                c.deinit();
+                dr_p.gpa.destroy(c);
+            }
         }
     }
 
@@ -887,13 +1041,7 @@ pub const Drafter = struct {
     }
 
     fn holdFn(ptr: *anyopaque, items: []const dr.Hold) anyerror!void {
-        const dr_p = cast(ptr);
-        for (items) |item| {
-            const ctx = dr_p.entries.get(item.stream) orelse return error.DraftStreamUnknown;
-            if (item.lanes != null or item.depth == 0 or item.depth > dr_p.depth or item.position != ctx.end + 1)
-                return error.DSparkHoldGeometry;
-            try dr_p.holdOne(ctx, item.pending, item.depth);
-        }
+        try cast(ptr).holdMany(items);
     }
 
     fn heldFn(ptr: *anyopaque, streams: []const *Stream, destinations: []const []u32) anyerror!void {

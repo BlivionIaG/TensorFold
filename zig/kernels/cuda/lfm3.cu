@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "liquid_conv.cuh"
+#include "paged_attn.cuh"
 
 namespace tf_lfm3_i8 {
 
@@ -994,6 +995,222 @@ tf_lfm3v_bias_add(__nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict
     X[idx] = __float2bfloat16_rn(__fadd_rn(tf_glue::bf(X[idx]), tf_glue::bf(bias[col])));
 }
 
+// Fuses vision 3x3 depthwise gated conv + dynamic INT8 quant (W=1024): grid=(patches, 1, 1), block=256.
+extern "C" __global__ void __launch_bounds__(256)
+tf_lfm3v_conv3x3_quant_i8(
+    const __nv_bfloat16* __restrict__ bcx,
+    const __nv_bfloat16* __restrict__ weights,
+    int8_t* __restrict__ out_i8,
+    float* __restrict__ out_scale,
+    unsigned int gh, unsigned int gw
+) {
+    const unsigned int row = static_cast<unsigned int>(blockIdx.x);
+    const int tid = threadIdx.x;
+    const uint2 pos = tf_lfm3v::place(row, gw);
+    __shared__ __nv_bfloat16 sm_y[1024];
+    __shared__ float s_red[8];
+
+    float amax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned int channel = static_cast<unsigned int>(tid + 256 * j);
+        float acc = 0.0f;
+#pragma unroll
+        for (int dy = -1; dy <= 1; ++dy) {
+#pragma unroll
+            for (int dx = -1; dx <= 1; ++dx) {
+                const int sy = static_cast<int>(pos.y) + dy;
+                const int sx = static_cast<int>(pos.x) + dx;
+                float bx = 0.0f;
+                if (sy >= 0 && sx >= 0 && sy < static_cast<int>(gh) && sx < static_cast<int>(gw)) {
+                    const int64_t src = static_cast<int64_t>(tf_lfm3v::merge_index(static_cast<unsigned int>(sy), static_cast<unsigned int>(sx), gw)) * 3 * tf_lfm3v::W + channel;
+                    bx = tf_glue::rbf(__fmul_rn(tf_glue::bf(__ldg(bcx + src)), tf_glue::bf(__ldg(bcx + src + 2 * tf_lfm3v::W))));
+                }
+                acc = __fadd_rn(acc, __fmul_rn(bx, tf_glue::bf(__ldg(weights + static_cast<int64_t>(channel) * 9 + (dy + 1) * 3 + (dx + 1)))));
+            }
+        }
+        const float conv = tf_glue::rbf(acc);
+        const __nv_bfloat16 y_bf = __float2bfloat16_rn(__fmul_rn(conv, tf_glue::bf(__ldg(bcx + static_cast<int64_t>(row) * 3 * tf_lfm3v::W + tf_lfm3v::W + channel))));
+        sm_y[channel] = y_bf;
+        amax = fmaxf(amax, fabsf(tf_glue::bf(y_bf)));
+    }
+
+    amax = tf_common::block_max_tree(amax, s_red, 8);
+    const float sc = (amax > 1e-30f) ? (amax / 127.0f) : 1.0f;
+    const float inv_sc = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
+    if (tid == 0) out_scale[row] = sc;
+    if (tid < 128) {
+        float yf[8];
+        tf_common::unpack8(reinterpret_cast<const uint4*>(sm_y)[tid], yf);
+        reinterpret_cast<uint2*>(out_i8 + static_cast<int64_t>(row) * tf_lfm3v::W)[tid] = tf_lfm3_i8::pack8_i8(yf, inv_sc);
+    }
+}
+
+// In-place Q/K head RMSNorm + axial RoPE directly on packed QKV [patches, 2048] (Q[0..1024), K[1024..1536), V[1536..2048)).
+extern "C" __global__ void __launch_bounds__(32)
+tf_lfm3v_qk_axial_rope_packed(
+    __nv_bfloat16* __restrict__ qkv,
+    const __nv_bfloat16* __restrict__ qn,
+    const __nv_bfloat16* __restrict__ kn,
+    unsigned int gw
+) {
+    const unsigned int head = blockIdx.x;
+    const unsigned int row = blockIdx.y;
+    const unsigned int lane = threadIdx.x;
+    const bool is_q = head < 16u;
+    const int64_t row_off = static_cast<int64_t>(row) * 2048;
+    __nv_bfloat16* src = qkv + row_off + (is_q ? (head * 64u) : (1024u + (head - 16u) * 64u));
+    const __nv_bfloat16* gain = is_q ? qn : kn;
+    const float a = tf_glue::bf(src[lane]);
+    const float b = tf_glue::bf(src[lane + 32]);
+    const float ss = tf_glue::warp_sum(__fadd_rn(__fmul_rn(a, a), __fmul_rn(b, b)));
+    const float inv = tf_common::rms_scale(ss, 64, 1e-5f);
+    const float na = tf_glue::bf(__float2bfloat16_rn(__fmul_rn(tf_glue::rbf(__fmul_rn(a, inv)), tf_glue::bf(gain[lane]))));
+    const float nb = tf_glue::bf(__float2bfloat16_rn(__fmul_rn(tf_glue::rbf(__fmul_rn(b, inv)), tf_glue::bf(gain[lane + 32]))));
+    const uint2 pos = tf_lfm3v::place(row, gw);
+    const float coord = static_cast<float>(lane < 16u ? pos.y : pos.x);
+    const float angle = coord * exp2f(-static_cast<float>(lane & 15u) * (19.931568569324174f / 16.0f));
+    float sn, cs;
+    sincosf(angle, &sn, &cs);
+    src[lane] = __float2bfloat16_rn(__fsub_rn(__fmul_rn(na, cs), __fmul_rn(nb, sn)));
+    src[lane + 32] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(nb, cs), __fmul_rn(na, sn)));
+}
+
+// GQA-shared Vision Attention from packed QKV [patches, 2048]: grid=(8 kv_heads, ceil(patches/4)), block=256.
+extern "C" __global__ void __launch_bounds__(256)
+tf_lfm3v_attention_packed(
+    const __nv_bfloat16* __restrict__ qkv,
+    __nv_bfloat16* __restrict__ y,
+    unsigned int patches
+) {
+    constexpr int TILE_KV = 32;
+    const unsigned int kh = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const unsigned int q_local = static_cast<unsigned int>(warp >> 1);
+    const unsigned int head = kh * 2u + static_cast<unsigned int>(warp & 1);
+    const unsigned int q_row = blockIdx.y * 4u + q_local;
+
+    __shared__ __nv_bfloat16 sm_k[TILE_KV][64];
+    __shared__ __nv_bfloat16 sm_v[TILE_KV][64];
+
+    float qa = 0.0f, qb = 0.0f;
+    if (q_row < patches) {
+        const int64_t qi = static_cast<int64_t>(q_row) * 2048 + head * 64u + lane;
+        qa = tf_glue::bf(qkv[qi]);
+        qb = tf_glue::bf(qkv[qi + 32]);
+    }
+
+    float maximum = -INFINITY;
+    float total = 0.0f;
+    float ya = 0.0f, yb = 0.0f;
+
+    for (unsigned int kb = 0; kb < patches; kb += TILE_KV) {
+        const int r = tid >> 3;
+        const int c8 = (tid & 7) << 3;
+        const unsigned int gkey = kb + static_cast<unsigned int>(r);
+        uint4 kv_v = make_uint4(0, 0, 0, 0);
+        uint4 vv_v = make_uint4(0, 0, 0, 0);
+        if (gkey < patches) {
+            const int64_t row_base = static_cast<int64_t>(gkey) * 2048 + 1024 + kh * 64u + c8;
+            kv_v = __ldg(reinterpret_cast<const uint4*>(qkv + row_base));
+            vv_v = __ldg(reinterpret_cast<const uint4*>(qkv + row_base + 512));
+        }
+        *reinterpret_cast<uint4*>(&sm_k[r][c8]) = kv_v;
+        *reinterpret_cast<uint4*>(&sm_v[r][c8]) = vv_v;
+        __syncthreads();
+
+        if (q_row < patches) {
+            const int k_end = static_cast<int>((patches - kb < TILE_KV) ? (patches - kb) : TILE_KV);
+            for (int r_kv = 0; r_kv < k_end; ++r_kv) {
+                const float ka = tf_glue::bf(sm_k[r_kv][lane]);
+                const float kb_v = tf_glue::bf(sm_k[r_kv][lane + 32]);
+                const float dot = tf_glue::warp_sum(__fmaf_rn(qa, ka, __fmul_rn(qb, kb_v)));
+                const float score = dot * 0.125f;
+                const float next = fmaxf(maximum, score);
+                const float alpha = (maximum == -INFINITY) ? 0.0f : __expf(maximum - next);
+                const float prob = __expf(score - next);
+                total = total * alpha + prob;
+                ya = ya * alpha + prob * tf_glue::bf(sm_v[r_kv][lane]);
+                yb = yb * alpha + prob * tf_glue::bf(sm_v[r_kv][lane + 32]);
+                maximum = next;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (q_row < patches) {
+        const float inv_l = (total > 0.0f) ? (1.0f / total) : 0.0f;
+        const int64_t oi = (static_cast<int64_t>(q_row) * 16 + head) * 64 + lane;
+        y[oi] = __float2bfloat16_rn(ya * inv_l);
+        y[oi + 32] = __float2bfloat16_rn(yb * inv_l);
+    }
+}
+
+// Fuses optional residual (H + R) + per-patch LayerNorm(1024, eps=1e-6) + 2x2 merge (4 patches -> 4096) + per-token INT8 quant.
+// grid=(tokens, 1, 1), block=256.
+extern "C" __global__ void __launch_bounds__(256)
+tf_lfm3v_layer_norm_merge4_quant_i8(
+    const __nv_bfloat16* __restrict__ H,
+    const __nv_bfloat16* __restrict__ R,
+    const __nv_bfloat16* __restrict__ W,
+    const __nv_bfloat16* __restrict__ B,
+    int8_t* __restrict__ out_i8,
+    float* __restrict__ out_scale,
+    int tokens
+) {
+    const int tok = static_cast<int>(blockIdx.x);
+    if (tok >= tokens) return;
+    const int tid = threadIdx.x;
+    __shared__ float red[8];
+    __shared__ __nv_bfloat16 sm_y[4096];
+
+    float amax = 0.0f;
+    for (int sub = 0; sub < 4; ++sub) {
+        const int64_t p_base = (static_cast<int64_t>(tok) * 4 + sub) * tf_lfm3v::W;
+        float v[4];
+        float sum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int col = tid + 256 * j;
+            float val = tf_glue::bf(__ldg(H + p_base + col));
+            if (R != nullptr) {
+                val = tf_glue::bf(__float2bfloat16_rn(__fadd_rn(val, tf_glue::bf(__ldg(R + p_base + col)))));
+            }
+            v[j] = val;
+            sum = __fadd_rn(sum, val);
+        }
+        const float mean = tf_common::block_sum_tree(sum, red, 8) / static_cast<float>(tf_lfm3v::W);
+        float sq = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            v[j] = __fsub_rn(v[j], mean);
+            sq = __fadd_rn(sq, __fmul_rn(v[j], v[j]));
+        }
+        const float inv = tf_common::rms_scale(tf_common::block_sum_tree(sq, red, 8), tf_lfm3v::W, 1e-6f);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int col = tid + 256 * j;
+            const __nv_bfloat16 yb = __float2bfloat16_rn(__fmaf_rn(__fmul_rn(v[j], inv), tf_glue::bf(__ldg(W + col)), tf_glue::bf(__ldg(B + col))));
+            sm_y[sub * 1024 + col] = yb;
+            amax = fmaxf(amax, fabsf(tf_glue::bf(yb)));
+        }
+        __syncthreads();
+    }
+
+    amax = tf_common::block_max_tree(amax, red, 8);
+    const float sc = (amax > 1e-30f) ? (amax / 127.0f) : 1.0f;
+    const float inv_sc = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
+    if (tid == 0) out_scale[tok] = sc;
+    const int64_t dst_base = static_cast<int64_t>(tok) * 4096;
+    for (int c = tid; c < 512; c += 256) {
+        float yf[8];
+        tf_common::unpack8(reinterpret_cast<const uint4*>(sm_y)[c], yf);
+        reinterpret_cast<uint2*>(out_i8 + dst_base)[c] = tf_lfm3_i8::pack8_i8(yf, inv_sc);
+    }
+}
+
 // ============================================================================
 // LFM3 sm_72 GQA-Shared Causal Paged Full-Attention & Sliding-Window Attention
 // (H=16, HK=4, D=128, PAGE=512, KVD=512)
@@ -1100,6 +1317,299 @@ tf_lfm3_full_prefill_sm72(const __nv_bfloat16* __restrict__ q, const __nv_bfloat
 #pragma unroll
         for (int j = 0; j < 4; ++j) out[oi + j] = __float2bfloat16_rn(of[j] * inv_l);
     }
+}
+
+namespace tf_lfm3_kv_i8 {
+
+// Row layout: [512 int8 (4 heads * 128 dims) | 4 float head scales (16 bytes)] = 528 bytes (16B aligned).
+constexpr int64_t ROW_BYTES = 528;
+
+__device__ __forceinline__ int64_t key_byte_at(const int* __restrict__ pt, long long ps_bytes, int pos) {
+    const int pg = pos >> 9;
+    const int in_pg = pos & 511;
+    const int64_t pg_base = pt ? static_cast<int64_t>(pt[pg]) * ps_bytes : static_cast<int64_t>(pg) * 512LL * ROW_BYTES;
+    return pg_base + static_cast<int64_t>(in_pg) * ROW_BYTES;
+}
+
+__device__ __forceinline__ void unpack_i8x4(int32_t packed, float (&dst)[4]) {
+    dst[0] = static_cast<float>(static_cast<int8_t>(packed & 0xff));
+    dst[1] = static_cast<float>(static_cast<int8_t>((packed >> 8) & 0xff));
+    dst[2] = static_cast<float>(static_cast<int8_t>((packed >> 16) & 0xff));
+    dst[3] = static_cast<float>(static_cast<int8_t>((packed >> 24) & 0xff));
+}
+
+}  // namespace tf_lfm3_kv_i8
+
+// Paged INT8 KV write over up to 8 stream segments: grid=(rows, 8, 1), block=32 (head g<4: K[g], g>=4: V[g-4]).
+extern "C" __global__ void __launch_bounds__(32)
+tf_lfm3_kv_write_i8_segs(
+    const AttnSegs sg,
+    const __nv_bfloat16* __restrict__ kv_in,
+    int rows
+) {
+    const int r = static_cast<int>(blockIdx.x);
+    if (r >= rows) return;
+    const int g = static_cast<int>(blockIdx.y);
+    const bool is_v = g >= 4;
+    const int kh = g & 3;
+    const int lane = threadIdx.x;
+    const int seg = seg_of(sg, r);
+    const int pos = sg.META[seg][0] + (r - sg.ROW0[seg]);
+    const int64_t dst_row = tf_lfm3_kv_i8::key_byte_at(sg.PT[seg], sg.PS, pos);
+    uint8_t* dst = reinterpret_cast<uint8_t*>(is_v ? sg.VC[seg] : sg.KC[seg]) + dst_row;
+    const __nv_bfloat16* src = kv_in + static_cast<int64_t>(r) * 1024 + (is_v ? 512 : 0) + kh * 128 + lane * 4;
+    float xf[4];
+    tf_lfm3_attn::load_bf4(src, xf);
+    float amax = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
+    amax = tf_common::warp_max(amax);
+    const float sc = (amax > 1e-30f) ? (amax / 127.0f) : 1.0f;
+    const float inv_sc = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
+    const uint32_t packed = tf_lfm3_i8::pack4_i8(
+        tf_lfm3_i8::quant_sym_i8(xf[0], inv_sc),
+        tf_lfm3_i8::quant_sym_i8(xf[1], inv_sc),
+        tf_lfm3_i8::quant_sym_i8(xf[2], inv_sc),
+        tf_lfm3_i8::quant_sym_i8(xf[3], inv_sc));
+    reinterpret_cast<uint32_t*>(dst + kh * 128)[lane] = packed;
+    if (lane == 0) reinterpret_cast<float*>(dst + 512)[kh] = sc;
+}
+
+// GQA-shared causal paged full-attention prefill reading INT8 KV cache: grid=(4 kv_heads, ceil(rows/2)), block=256, TILE_KV=32 (8.25 KiB SMEM).
+extern "C" __global__ void __launch_bounds__(256)
+tf_lfm3_full_prefill_i8_sm72(
+    const __nv_bfloat16* __restrict__ q,
+    const uint8_t* __restrict__ kc,
+    const uint8_t* __restrict__ vc,
+    __nv_bfloat16* __restrict__ out,
+    int p0, int rows, float scale,
+    const int* __restrict__ pt, long long ps_bytes
+) {
+    constexpr int TILE_KV = 32;
+    const int kh = static_cast<int>(blockIdx.x);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int q_local = warp >> 2;
+    const int head = kh * 4 + (warp & 3);
+    const int q_row = static_cast<int>(blockIdx.y) * 2 + q_local;
+
+    __shared__ int8_t sm_k[TILE_KV][128];
+    __shared__ int8_t sm_v[TILE_KV][128];
+    __shared__ float sm_ks[TILE_KV];
+    __shared__ float sm_vs[TILE_KV];
+
+    float qf[4] = {0.f, 0.f, 0.f, 0.f};
+    if (q_row < rows) {
+        const int64_t qi = (static_cast<int64_t>(q_row) * 16 + head) * 128 + lane * 4;
+        tf_lfm3_attn::load_bf4(q + qi, qf);
+    }
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    float of[4] = {0.f, 0.f, 0.f, 0.f};
+
+    const int block_last_row = min(rows - 1, static_cast<int>(blockIdx.y) * 2 + 1);
+    const int max_key = p0 + block_last_row + 1;
+    const int q_pos = p0 + q_row;
+
+    for (int kb = 0; kb < max_key; kb += TILE_KV) {
+        const int r = tid >> 3;
+        const int c16 = (tid & 7) << 4;
+        const int gkey = kb + r;
+        int4 kv_v = make_int4(0, 0, 0, 0);
+        int4 vv_v = make_int4(0, 0, 0, 0);
+        if (gkey < max_key) {
+            const int64_t row_off = tf_lfm3_kv_i8::key_byte_at(pt, ps_bytes, gkey);
+            kv_v = __ldg(reinterpret_cast<const int4*>(kc + row_off + kh * 128 + c16));
+            vv_v = __ldg(reinterpret_cast<const int4*>(vc + row_off + kh * 128 + c16));
+            if (c16 == 0) {
+                sm_ks[r] = __ldg(reinterpret_cast<const float*>(kc + row_off + 512) + kh);
+                sm_vs[r] = __ldg(reinterpret_cast<const float*>(vc + row_off + 512) + kh);
+            }
+        } else if (c16 == 0) {
+            sm_ks[r] = 0.0f;
+            sm_vs[r] = 0.0f;
+        }
+        *reinterpret_cast<int4*>(&sm_k[r][c16]) = kv_v;
+        *reinterpret_cast<int4*>(&sm_v[r][c16]) = vv_v;
+        __syncthreads();
+
+        if (q_row < rows) {
+            const int r_end = min(TILE_KV, q_pos - kb + 1);
+            for (int ri = 0; ri < r_end; ++ri) {
+                float kf[4], vf[4];
+                tf_lfm3_kv_i8::unpack_i8x4(*reinterpret_cast<const int32_t*>(&sm_k[ri][lane * 4]), kf);
+                tf_lfm3_kv_i8::unpack_i8x4(*reinterpret_cast<const int32_t*>(&sm_v[ri][lane * 4]), vf);
+                float dot = __fmul_rn(qf[0], kf[0]);
+                dot = __fmaf_rn(qf[1], kf[1], dot);
+                dot = __fmaf_rn(qf[2], kf[2], dot);
+                dot = __fmaf_rn(qf[3], kf[3], dot);
+                dot = tf_glue::warp_sum(dot) * (scale * sm_ks[ri]);
+                const float next = fmaxf(m, dot);
+                const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - next);
+                const float prob = __expf(dot - next);
+                l = l * alpha + prob;
+                const float pv_s = prob * sm_vs[ri];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) of[j] = __fmaf_rn(of[j], alpha, pv_s * vf[j]);
+                m = next;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (q_row < rows) {
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        const int64_t oi = (static_cast<int64_t>(q_row) * 16 + head) * 128 + lane * 4;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) out[oi + j] = __float2bfloat16_rn(of[j] * inv_l);
+    }
+}
+
+// Paged INT8 full-attention decode split-K chunk kernel: grid=(rows, 4 kv_heads, n_splits), block=128 (4 warps = 4 Q heads of kh).
+// When n_splits == 1 and out != nullptr, writes directly to out and skips merge.
+extern "C" __global__ void __launch_bounds__(128)
+tf_lfm3_full_decode_i8_chunk(
+    const AttnSegs sg,
+    const __nv_bfloat16* __restrict__ q,
+    float* __restrict__ po,
+    float* __restrict__ pm,
+    float* __restrict__ pl,
+    __nv_bfloat16* __restrict__ out,
+    int n_splits, float scale
+) {
+    constexpr int TILE_KV = 32;
+    const int r = static_cast<int>(blockIdx.x);
+    const int kh = static_cast<int>(blockIdx.y);
+    const int sp = static_cast<int>(blockIdx.z);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int head = kh * 4 + warp;
+
+    const int seg = seg_of(sg, r);
+    const int* pt = sg.PT[seg];
+    const uint8_t* kc = reinterpret_cast<const uint8_t*>(sg.KC[seg]);
+    const uint8_t* vc = reinterpret_cast<const uint8_t*>(sg.VC[seg]);
+    const int limit = sg.META[seg][0] + (r - sg.ROW0[seg]) + 1;
+    const int total_tiles = (limit + (TILE_KV - 1)) >> 5;
+
+    __shared__ int8_t sm_k[TILE_KV][128];
+    __shared__ int8_t sm_v[TILE_KV][128];
+    __shared__ float sm_ks[TILE_KV];
+    __shared__ float sm_vs[TILE_KV];
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    float of[4] = {0.f, 0.f, 0.f, 0.f};
+
+    if (sp < total_tiles) {
+        float qf[4];
+        const int64_t qi = (static_cast<int64_t>(r) * 16 + head) * 128 + lane * 4;
+        tf_lfm3_attn::load_bf4(q + qi, qf);
+
+        for (int t_idx = sp; t_idx < total_tiles; t_idx += n_splits) {
+            const int kb = t_idx << 5;
+            const int pg = kb >> 9;
+            const int pg_off = kb & 511;
+            const int64_t pg_base = pt ? static_cast<int64_t>(pt[pg]) * sg.PS : static_cast<int64_t>(pg) * 512LL * tf_lfm3_kv_i8::ROW_BYTES;
+
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const int idx = tid + u * 128;
+                const int kr = idx >> 3;
+                const int c16 = (idx & 7) << 4;
+                const int gkey = kb + kr;
+                int4 kv_v = make_int4(0, 0, 0, 0);
+                int4 vv_v = make_int4(0, 0, 0, 0);
+                if (gkey < limit) {
+                    const int64_t row_off = pg_base + static_cast<int64_t>(pg_off + kr) * tf_lfm3_kv_i8::ROW_BYTES;
+                    kv_v = __ldg(reinterpret_cast<const int4*>(kc + row_off + kh * 128 + c16));
+                    vv_v = __ldg(reinterpret_cast<const int4*>(vc + row_off + kh * 128 + c16));
+                    if (c16 == 0) {
+                        sm_ks[kr] = __ldg(reinterpret_cast<const float*>(kc + row_off + 512) + kh);
+                        sm_vs[kr] = __ldg(reinterpret_cast<const float*>(vc + row_off + 512) + kh);
+                    }
+                } else if (c16 == 0) {
+                    sm_ks[kr] = 0.0f;
+                    sm_vs[kr] = 0.0f;
+                }
+                *reinterpret_cast<int4*>(&sm_k[kr][c16]) = kv_v;
+                *reinterpret_cast<int4*>(&sm_v[kr][c16]) = vv_v;
+            }
+            __syncthreads();
+
+            const int r_end = min(TILE_KV, limit - kb);
+            for (int ri = 0; ri < r_end; ++ri) {
+                float kf[4], vf[4];
+                tf_lfm3_kv_i8::unpack_i8x4(*reinterpret_cast<const int32_t*>(&sm_k[ri][lane * 4]), kf);
+                tf_lfm3_kv_i8::unpack_i8x4(*reinterpret_cast<const int32_t*>(&sm_v[ri][lane * 4]), vf);
+                float dot = __fmul_rn(qf[0], kf[0]);
+                dot = __fmaf_rn(qf[1], kf[1], dot);
+                dot = __fmaf_rn(qf[2], kf[2], dot);
+                dot = __fmaf_rn(qf[3], kf[3], dot);
+                dot = tf_glue::warp_sum(dot) * (scale * sm_ks[ri]);
+                const float next = fmaxf(m, dot);
+                const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - next);
+                const float prob = __expf(dot - next);
+                l = l * alpha + prob;
+                const float pv_s = prob * sm_vs[ri];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) of[j] = __fmaf_rn(of[j], alpha, pv_s * vf[j]);
+                m = next;
+            }
+            __syncthreads();
+        }
+    }
+
+    if (n_splits == 1 && out != nullptr) {
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        const int64_t oi = (static_cast<int64_t>(r) * 16 + head) * 128 + lane * 4;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) out[oi + j] = __float2bfloat16_rn(of[j] * inv_l);
+        return;
+    }
+
+    const int64_t midx = (static_cast<int64_t>(r) * n_splits + sp) * 16 + head;
+    if (lane == 0) {
+        pm[midx] = m;
+        pl[midx] = l;
+    }
+    const int64_t o_base = midx * 128 + lane * 4;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) po[o_base + j] = of[j];
+}
+
+// Merge INT8 decode split-K partials: grid=(rows, 16 query_heads, 1), block=128 (1 thread per head dim).
+extern "C" __global__ void __launch_bounds__(128)
+tf_lfm3_full_decode_i8_merge(
+    const float* __restrict__ po,
+    const float* __restrict__ pm,
+    const float* __restrict__ pl,
+    __nv_bfloat16* __restrict__ out,
+    int n_splits
+) {
+    const int r = static_cast<int>(blockIdx.x);
+    const int head = static_cast<int>(blockIdx.y);
+    const int d = threadIdx.x;
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    float of = 0.0f;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        const int64_t midx = (static_cast<int64_t>(r) * n_splits + sp) * 16 + head;
+        const float mp = pm[midx];
+        if (mp == -INFINITY) continue;
+        const float lp = pl[midx];
+        const float vp = po[midx * 128 + d];
+        const float next = fmaxf(m, mp);
+        const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - next);
+        const float beta = __expf(mp - next);
+        l = l * alpha + lp * beta;
+        of = __fmaf_rn(of, alpha, vp * beta);
+        m = next;
+    }
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    out[(static_cast<int64_t>(r) * 16 + head) * 128 + d] = __float2bfloat16_rn(of * inv_l);
 }
 
 // GQA-shared sliding-window causal prefill: grid=(4 kv_heads, ceil(rows/2)), block=256, TILE_KV=32 (16 KiB SMEM).
@@ -1408,7 +1918,263 @@ tf_lfm3_dspark_attn_sm72(
     for (int j = 0; j < 4; ++j) out[qi + j] = __float2bfloat16_rn(of[j] * inv_l);
 }
 
-// Stage 1 (W8A8 INT8 Markov bias + partial argmax): grid=(128, 1, 1), block=256 (each block quantizes w1[walk_ids[step]]).
+// Write absorbed DSpark Layer 3 KV [rows, 2 * 512] into linear INT8 cache (528 B/row): grid=(rows, 8, 1), block=32.
+extern "C" __global__ void __launch_bounds__(32)
+tf_lfm3_dspark_kv_write_i8(
+    const __nv_bfloat16* __restrict__ kv_in,
+    uint8_t* __restrict__ kc,
+    uint8_t* __restrict__ vc,
+    int start_pos, int rows
+) {
+    const int r = static_cast<int>(blockIdx.x);
+    if (r >= rows) return;
+    const int g = static_cast<int>(blockIdx.y);
+    const bool is_v = g >= 4;
+    const int kh = g & 3;
+    const int lane = threadIdx.x;
+    const int64_t dst_row = static_cast<int64_t>(start_pos + r) * tf_lfm3_kv_i8::ROW_BYTES;
+    uint8_t* dst = (is_v ? vc : kc) + dst_row;
+    const __nv_bfloat16* src = kv_in + static_cast<int64_t>(r) * 1024 + (is_v ? 512 : 0) + kh * 128 + lane * 4;
+    float xf[4];
+    tf_lfm3_attn::load_bf4(src, xf);
+    float amax = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
+    amax = tf_common::warp_max(amax);
+    const float sc = (amax > 1e-30f) ? (amax / 127.0f) : 1.0f;
+    const float inv_sc = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
+    const uint32_t packed = tf_lfm3_i8::pack4_i8(
+        tf_lfm3_i8::quant_sym_i8(xf[0], inv_sc),
+        tf_lfm3_i8::quant_sym_i8(xf[1], inv_sc),
+        tf_lfm3_i8::quant_sym_i8(xf[2], inv_sc),
+        tf_lfm3_i8::quant_sym_i8(xf[3], inv_sc));
+    reinterpret_cast<uint32_t*>(dst + kh * 128)[lane] = packed;
+    if (lane == 0) reinterpret_cast<float*>(dst + 512)[kh] = sc;
+}
+
+template <bool KV_I8>
+__device__ __forceinline__ void dspark_attn_batched_impl(
+    const __nv_bfloat16* __restrict__ q,
+    const uint64_t* __restrict__ kc_ptrs,
+    const uint64_t* __restrict__ vc_ptrs,
+    const __nv_bfloat16* __restrict__ k_blk,
+    const __nv_bfloat16* __restrict__ v_blk,
+    __nv_bfloat16* __restrict__ out,
+    const int* __restrict__ anchor_pos_arr,
+    int blk_kv_stride,
+    int block_size, int win, int ring_len, int is_causal, float scale
+) {
+    constexpr int TILE_KV = 32;
+    const int kh = static_cast<int>(blockIdx.x);
+    const int q_row = static_cast<int>(blockIdx.y);
+    const int b = static_cast<int>(blockIdx.z);
+    if (q_row >= block_size) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int head = kh * 4 + warp;
+
+    const int row_global = b * block_size + q_row;
+    const int anchor_pos = anchor_pos_arr[b];
+    const uint64_t kc_raw = kc_ptrs[b];
+    const uint64_t vc_raw = vc_ptrs[b];
+
+    float qf[4];
+    const int64_t qi = (static_cast<int64_t>(row_global) * 16 + head) * 128 + lane * 4;
+    tf_lfm3_attn::load_bf4(q + qi, qf);
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    float of[4] = {0.f, 0.f, 0.f, 0.f};
+
+    const int q_pos = anchor_pos + q_row;
+    const int k_lo = (win > 0 && q_pos >= win) ? (q_pos - win + 1) : 0;
+
+    if constexpr (KV_I8) {
+        __shared__ int8_t sm_k[TILE_KV][128];
+        __shared__ int8_t sm_v[TILE_KV][128];
+        __shared__ float sm_ks[TILE_KV];
+        __shared__ float sm_vs[TILE_KV];
+        const uint8_t* kc_i8 = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(kc_raw));
+        const uint8_t* vc_i8 = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(vc_raw));
+
+        for (int kb = k_lo; kb < anchor_pos; kb += TILE_KV) {
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const int idx = tid + u * 128;
+                const int r = idx >> 3;
+                const int c16 = (idx & 7) << 4;
+                const int gkey = kb + r;
+                int4 kv_v = make_int4(0, 0, 0, 0);
+                int4 vv_v = make_int4(0, 0, 0, 0);
+                if (gkey < anchor_pos) {
+                    const int64_t row_off = static_cast<int64_t>(gkey) * tf_lfm3_kv_i8::ROW_BYTES;
+                    kv_v = __ldg(reinterpret_cast<const int4*>(kc_i8 + row_off + kh * 128 + c16));
+                    vv_v = __ldg(reinterpret_cast<const int4*>(vc_i8 + row_off + kh * 128 + c16));
+                    if (c16 == 0) {
+                        sm_ks[r] = __ldg(reinterpret_cast<const float*>(kc_i8 + row_off + 512) + kh);
+                        sm_vs[r] = __ldg(reinterpret_cast<const float*>(vc_i8 + row_off + 512) + kh);
+                    }
+                } else if (c16 == 0) {
+                    sm_ks[r] = 0.0f;
+                    sm_vs[r] = 0.0f;
+                }
+                *reinterpret_cast<int4*>(&sm_k[r][c16]) = kv_v;
+                *reinterpret_cast<int4*>(&sm_v[r][c16]) = vv_v;
+            }
+            __syncthreads();
+
+            const int r_end = min(TILE_KV, anchor_pos - kb);
+            for (int r = 0; r < r_end; ++r) {
+                float kf[4], vf[4];
+                tf_lfm3_kv_i8::unpack_i8x4(*reinterpret_cast<const int32_t*>(&sm_k[r][lane * 4]), kf);
+                tf_lfm3_kv_i8::unpack_i8x4(*reinterpret_cast<const int32_t*>(&sm_v[r][lane * 4]), vf);
+                float dot = __fmul_rn(qf[0], kf[0]);
+                dot = __fmaf_rn(qf[1], kf[1], dot);
+                dot = __fmaf_rn(qf[2], kf[2], dot);
+                dot = __fmaf_rn(qf[3], kf[3], dot);
+                dot = tf_glue::warp_sum(dot) * (scale * sm_ks[r]);
+                const float next = fmaxf(m, dot);
+                const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - next);
+                const float prob = __expf(dot - next);
+                l = l * alpha + prob;
+                const float pv_s = prob * sm_vs[r];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) of[j] = __fmaf_rn(of[j], alpha, pv_s * vf[j]);
+                m = next;
+            }
+            __syncthreads();
+        }
+    } else {
+        __shared__ __nv_bfloat16 sm_k[TILE_KV][128];
+        __shared__ __nv_bfloat16 sm_v[TILE_KV][128];
+        const __nv_bfloat16* kc_base = reinterpret_cast<const __nv_bfloat16*>(static_cast<uintptr_t>(kc_raw));
+        const __nv_bfloat16* vc_base = reinterpret_cast<const __nv_bfloat16*>(static_cast<uintptr_t>(vc_raw));
+
+        for (int kb = k_lo; kb < anchor_pos; kb += TILE_KV) {
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int idx = tid + u * 128;
+                const int r = idx >> 4;
+                const int c8 = (idx & 15) << 3;
+                const int gkey = kb + r;
+                uint4 kv_v = make_uint4(0, 0, 0, 0);
+                uint4 vv_v = make_uint4(0, 0, 0, 0);
+                if (gkey < anchor_pos) {
+                    const int k_slot = (ring_len > 0) ? (gkey % ring_len) : gkey;
+                    const int64_t off = (static_cast<int64_t>(k_slot) * 4 + kh) * 128 + c8;
+                    kv_v = __ldg(reinterpret_cast<const uint4*>(kc_base + off));
+                    vv_v = __ldg(reinterpret_cast<const uint4*>(vc_base + off));
+                }
+                *reinterpret_cast<uint4*>(&sm_k[r][c8]) = kv_v;
+                *reinterpret_cast<uint4*>(&sm_v[r][c8]) = vv_v;
+            }
+            __syncthreads();
+
+            const int r_end = min(TILE_KV, anchor_pos - kb);
+            for (int r = 0; r < r_end; ++r) {
+                float kf[4], vf[4];
+                tf_lfm3_attn::load_bf4(&sm_k[r][lane * 4], kf);
+                tf_lfm3_attn::load_bf4(&sm_v[r][lane * 4], vf);
+                float dot = __fmul_rn(qf[0], kf[0]);
+                dot = __fmaf_rn(qf[1], kf[1], dot);
+                dot = __fmaf_rn(qf[2], kf[2], dot);
+                dot = __fmaf_rn(qf[3], kf[3], dot);
+                dot = tf_glue::warp_sum(dot) * scale;
+                const float next = fmaxf(m, dot);
+                const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - next);
+                const float prob = __expf(dot - next);
+                l = l * alpha + prob;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) of[j] = of[j] * alpha + prob * vf[j];
+                m = next;
+            }
+            __syncthreads();
+        }
+    }
+
+    __shared__ __nv_bfloat16 sm_bk[TILE_KV][128];
+    __shared__ __nv_bfloat16 sm_bv[TILE_KV][128];
+    const int blk_end = is_causal ? (q_row + 1) : block_size;
+    for (int jb = 0; jb < blk_end; jb += TILE_KV) {
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int idx = tid + u * 128;
+            const int r = idx >> 4;
+            const int c8 = (idx & 15) << 3;
+            const int gj = jb + r;
+            uint4 kv_v = make_uint4(0, 0, 0, 0);
+            uint4 vv_v = make_uint4(0, 0, 0, 0);
+            if (gj < blk_end) {
+                const int64_t b_base = (static_cast<int64_t>(b) * block_size + gj) * blk_kv_stride + kh * 128 + c8;
+                kv_v = __ldg(reinterpret_cast<const uint4*>(k_blk + b_base));
+                vv_v = __ldg(reinterpret_cast<const uint4*>(v_blk + b_base));
+            }
+            *reinterpret_cast<uint4*>(&sm_bk[r][c8]) = kv_v;
+            *reinterpret_cast<uint4*>(&sm_bv[r][c8]) = vv_v;
+        }
+        __syncthreads();
+
+        const int r_end = min(TILE_KV, blk_end - jb);
+        for (int r = 0; r < r_end; ++r) {
+            float kf[4], vf[4];
+            tf_lfm3_attn::load_bf4(&sm_bk[r][lane * 4], kf);
+            tf_lfm3_attn::load_bf4(&sm_bv[r][lane * 4], vf);
+            float dot = __fmul_rn(qf[0], kf[0]);
+            dot = __fmaf_rn(qf[1], kf[1], dot);
+            dot = __fmaf_rn(qf[2], kf[2], dot);
+            dot = __fmaf_rn(qf[3], kf[3], dot);
+            dot = tf_glue::warp_sum(dot) * scale;
+            const float next = fmaxf(m, dot);
+            const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - next);
+            const float prob = __expf(dot - next);
+            l = l * alpha + prob;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) of[j] = of[j] * alpha + prob * vf[j];
+            m = next;
+        }
+        __syncthreads();
+    }
+
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) out[qi + j] = __float2bfloat16_rn(of[j] * inv_l);
+}
+
+// Batched DSpark block attention over BF16 committed contexts: grid=(4 kv_heads, block_size, n_streams), block=128.
+extern "C" __global__ void __launch_bounds__(128)
+tf_lfm3_dspark_attn_batched_sm72(
+    const __nv_bfloat16* __restrict__ q,
+    const uint64_t* __restrict__ kc_ptrs,
+    const uint64_t* __restrict__ vc_ptrs,
+    const __nv_bfloat16* __restrict__ k_blk,
+    const __nv_bfloat16* __restrict__ v_blk,
+    __nv_bfloat16* __restrict__ out,
+    const int* __restrict__ anchor_pos_arr,
+    int blk_kv_stride,
+    int block_size, int win, int ring_len, int is_causal, float scale
+) {
+    dspark_attn_batched_impl<false>(q, kc_ptrs, vc_ptrs, k_blk, v_blk, out, anchor_pos_arr,
+                                    blk_kv_stride, block_size, win, ring_len, is_causal, scale);
+}
+
+// Batched DSpark block attention over INT8 committed Layer 3 contexts: grid=(4 kv_heads, block_size, n_streams), block=128.
+extern "C" __global__ void __launch_bounds__(128)
+tf_lfm3_dspark_attn_batched_i8_sm72(
+    const __nv_bfloat16* __restrict__ q,
+    const uint64_t* __restrict__ kc_ptrs,
+    const uint64_t* __restrict__ vc_ptrs,
+    const __nv_bfloat16* __restrict__ k_blk,
+    const __nv_bfloat16* __restrict__ v_blk,
+    __nv_bfloat16* __restrict__ out,
+    const int* __restrict__ anchor_pos_arr,
+    int blk_kv_stride,
+    int block_size, int win, int ring_len, int is_causal, float scale
+) {
+    dspark_attn_batched_impl<true>(q, kc_ptrs, vc_ptrs, k_blk, v_blk, out, anchor_pos_arr,
+                                   blk_kv_stride, block_size, win, ring_len, is_causal, scale);
+}
+
+// Stage 1 (W8A8 INT8 Markov bias + partial argmax): grid=(128, n_streams, 1), block=256.
 extern "C" __global__ void __launch_bounds__(256)
 tf_lfm3_dspark_markov_score_i8(
     const __nv_bfloat16* __restrict__ base_logits,
@@ -1418,10 +2184,12 @@ tf_lfm3_dspark_markov_score_i8(
     const int* __restrict__ walk_ids,
     int step, int vocab, int rank,
     float* __restrict__ part_val,
-    int* __restrict__ part_id
+    int* __restrict__ part_id,
+    int block_size, int walk_stride
 ) {
     const int tid = threadIdx.x;
-    const int prev_tok = walk_ids[step];
+    const int b = static_cast<int>(blockIdx.y);
+    const int prev_tok = walk_ids[static_cast<int64_t>(b) * walk_stride + step];
     const __nv_bfloat16* prev_row = w1_bf16 + static_cast<int64_t>(prev_tok) * rank;
 
     __shared__ float s_red[8];
@@ -1433,18 +2201,13 @@ tf_lfm3_dspark_markov_score_i8(
     if (tid < rank) s_prev[tid] = tf_lfm3_i8::quant_sym_i8(pv, p_inv);
     __syncthreads();
 
-    // Preload s_prev[rank=256] as int4 into two registers in the warp! No, keep 4-thread-per-row or 1-thread-per-row?
-    // With 32-lane warp on rank=256: lane k loads 8 int8s = int2 (or stride=16 -> 16 int8s = int4 by lane < 16)!
-    // Even simpler: each CTA processes rows v = blockIdx.x * 256 + tid ... or better yet: 8 warps, 1 warp per row with __dp4a!
-    // Look: block=256 (8 warps), warp computes one vocab row's 256-dot in 16 lanes (or 32 lanes * 8 bytes):
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int n_warps_grid = static_cast<int>(gridDim.x) * 8;
     const int w_global = static_cast<int>(blockIdx.x) * 8 + warp;
 
-    // Pack s_prev into 64 int32s; for rank=256, 32 lanes * 8 = 256 -> lane loads int2!
     const int2 xv = (lane * 8 < rank) ? *reinterpret_cast<const int2*>(s_prev + lane * 8) : make_int2(0, 0);
-    const __nv_bfloat16* step_logits = base_logits + static_cast<int64_t>(step) * vocab;
+    const __nv_bfloat16* step_logits = base_logits + (static_cast<int64_t>(b) * block_size + step) * vocab;
 
     float best_v = -INFINITY;
     int best_i = 0;
@@ -1483,12 +2246,13 @@ tf_lfm3_dspark_markov_score_i8(
                 bi = s_bid[w];
             }
         }
-        part_val[blockIdx.x] = bv;
-        part_id[blockIdx.x] = bi;
+        const int64_t out_idx = static_cast<int64_t>(b) * gridDim.x + blockIdx.x;
+        part_val[out_idx] = bv;
+        part_id[out_idx] = bi;
     }
 }
 
-// Stage 1 (BF16 reference Markov bias + partial argmax): grid=(128, 1, 1), block=256.
+// Stage 1 (BF16 reference Markov bias + partial argmax): grid=(128, n_streams, 1), block=256.
 extern "C" __global__ void __launch_bounds__(256)
 tf_lfm3_dspark_markov_score_bf16(
     const __nv_bfloat16* __restrict__ base_logits,
@@ -1497,10 +2261,12 @@ tf_lfm3_dspark_markov_score_bf16(
     const int* __restrict__ walk_ids,
     int step, int vocab, int rank,
     float* __restrict__ part_val,
-    int* __restrict__ part_id
+    int* __restrict__ part_id,
+    int block_size, int walk_stride
 ) {
     const int tid = threadIdx.x;
-    const int prev_tok = walk_ids[step];
+    const int b = static_cast<int>(blockIdx.y);
+    const int prev_tok = walk_ids[static_cast<int64_t>(b) * walk_stride + step];
     const __nv_bfloat16* prev_row = w1_bf16 + static_cast<int64_t>(prev_tok) * rank;
 
     __shared__ float s_prev[256];
@@ -1511,7 +2277,7 @@ tf_lfm3_dspark_markov_score_bf16(
     const int lane = tid & 31;
     const int n_warps_grid = static_cast<int>(gridDim.x) * 8;
     const int w_global = static_cast<int>(blockIdx.x) * 8 + warp;
-    const __nv_bfloat16* step_logits = base_logits + static_cast<int64_t>(step) * vocab;
+    const __nv_bfloat16* step_logits = base_logits + (static_cast<int64_t>(b) * block_size + step) * vocab;
 
     float best_v = -INFINITY;
     int best_i = 0;
@@ -1549,12 +2315,14 @@ tf_lfm3_dspark_markov_score_bf16(
                 bi = s_bid[w];
             }
         }
-        part_val[blockIdx.x] = bv;
-        part_id[blockIdx.x] = bi;
+        const int64_t out_idx = static_cast<int64_t>(b) * gridDim.x + blockIdx.x;
+        part_val[out_idx] = bv;
+        part_id[out_idx] = bi;
     }
 }
 
-// Stage 2: reduce partial argmax, apply d2t delta offset into walk_ids[step+1], compute confidence_head prob.
+// Stage 2: reduce partial argmax across n_streams, apply d2t delta into walk_ids[b*walk_stride + step+1], compute confidence_head prob.
+// grid=(n_streams, 1, 1), block=128.
 extern "C" __global__ void __launch_bounds__(128)
 tf_lfm3_dspark_markov_finish(
     const float* __restrict__ part_val,
@@ -1567,17 +2335,25 @@ tf_lfm3_dspark_markov_finish(
     float conf_b,
     int* __restrict__ walk_ids,
     float* __restrict__ out_probs,
-    int step, int hidden, int rank
+    int step, int hidden, int rank,
+    int block_size, int walk_stride, int prob_stride
 ) {
     const int tid = threadIdx.x;
+    const int b = static_cast<int>(blockIdx.x);
+    int* my_walk = walk_ids + static_cast<int64_t>(b) * walk_stride;
+    const float* my_pval = part_val + static_cast<int64_t>(b) * n_parts;
+    const int* my_pid = part_id + static_cast<int64_t>(b) * n_parts;
+    const __nv_bfloat16* my_h = h_out_row + (static_cast<int64_t>(b) * block_size + step) * hidden;
+    float* my_probs = (out_probs != nullptr) ? (out_probs + static_cast<int64_t>(b) * prob_stride) : nullptr;
+
     float c_logit = 0.0f;
-    if (conf_w != nullptr && out_probs != nullptr) {
-        const int prev_tok = walk_ids[step];
+    if (conf_w != nullptr && my_probs != nullptr) {
+        const int prev_tok = my_walk[step];
         const __nv_bfloat16* prev_row = w1_bf16 + static_cast<int64_t>(prev_tok) * rank;
 
         float c_acc = 0.0f;
         for (int i = tid; i < hidden; i += 128) {
-            c_acc = __fmaf_rn(tf_glue::bf(__ldg(h_out_row + i)), tf_glue::bf(__ldg(conf_w + i)), c_acc);
+            c_acc = __fmaf_rn(tf_glue::bf(__ldg(my_h + i)), tf_glue::bf(__ldg(conf_w + i)), c_acc);
         }
         for (int i = tid; i < rank; i += 128) {
             c_acc = __fmaf_rn(tf_glue::bf(__ldg(prev_row + i)), tf_glue::bf(__ldg(conf_w + hidden + i)), c_acc);
@@ -1590,14 +2366,14 @@ tf_lfm3_dspark_markov_finish(
         float bv = -INFINITY;
         int bi = 0;
         for (int p = 0; p < n_parts; ++p) {
-            if (part_val[p] > bv) {
-                bv = part_val[p];
-                bi = part_id[p];
+            if (my_pval[p] > bv) {
+                bv = my_pval[p];
+                bi = my_pid[p];
             }
         }
-        walk_ids[step + 1] = bi + d2t[bi];
-        if (conf_w != nullptr && out_probs != nullptr) {
-            out_probs[step] = tf_glue::tf_sigmoid(c_logit);
+        my_walk[step + 1] = bi + d2t[bi];
+        if (conf_w != nullptr && my_probs != nullptr) {
+            my_probs[step] = tf_glue::tf_sigmoid(c_logit);
         }
     }
 }

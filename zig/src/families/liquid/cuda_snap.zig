@@ -130,15 +130,32 @@ pub fn States(comptime mdl: type) type {
         const page_bytes = mdl.page_elems * 2;
         const row_bytes = mdl.kv_width * 2;
 
+        fn pageBytesOf(m: *const mdl.Model) usize {
+            return if (@hasDecl(mdl.Model, "pageBytes")) m.pageBytes() else page_bytes;
+        }
+
+        fn rowBytesOf(m: *const mdl.Model) usize {
+            return if (@hasDecl(mdl.Model, "rowBytes")) m.rowBytes() else row_bytes;
+        }
+
         /// Bytes a state at `at` holds: whole snapshot pages.
         pub fn bytes(at: usize) u64 {
             const n = mdl.Model.fixed_bytes + at * (page_bytes / rows_page);
             return (n + page - 1) / page * page;
         }
 
+        /// Bytes a state on model `m` at `at` holds (accounts for INT8 vs BF16 KV).
+        pub fn bytesFor(m: *const mdl.Model, at: usize) u64 {
+            const pg_bytes = pageBytesOf(m);
+            const n = mdl.Model.fixed_bytes + at * (pg_bytes / rows_page);
+            return (n + page - 1) / page * page;
+        }
+
         /// `slot`'s state at `at`: fixed regions (the first from `tap` if set), a copy a run of whole pages, then rows.
         pub fn each(m: *const mdl.Model, slot: usize, at: usize, tap: ?u64, ctx: anytype, comptime f: fn (@TypeOf(ctx), dev: u64, off: usize, len: usize) anyerror!void) !void {
             if (at > m.caps[slot]) return error.PastPages;
+            const pg_bytes = pageBytesOf(m);
+            const r_bytes = rowBytesOf(m);
             var off: usize = 0;
             var i: usize = 0;
             while (m.fixed(slot, i)) |r| : (i += 1) { // a ring holds positions, not rows: whole
@@ -151,16 +168,16 @@ pub fn States(comptime mdl: type) type {
             while (q < whole) {
                 var n: usize = 1;
                 while (q + n < whole and ids[q + n] == ids[q] + n) n += 1;
-                try f(ctx, m.arena + @as(u64, ids[q]) * page_bytes, off, n * page_bytes);
-                off += n * page_bytes;
+                try f(ctx, m.arena + @as(u64, ids[q]) * pg_bytes, off, n * pg_bytes);
+                off += n * pg_bytes;
                 q += n;
             }
             const rows = at % rows_page;
             if (rows == 0) return;
-            const last = m.arena + @as(u64, ids[whole]) * page_bytes;
+            const last = m.arena + @as(u64, ids[whole]) * pg_bytes;
             for (0..2 * mdl.paged_layers) |l| { // layer a's keys at block 2a, its values at 2a + 1
-                try f(ctx, last + l * rows_page * row_bytes, off, rows * row_bytes);
-                off += rows * row_bytes;
+                try f(ctx, last + l * rows_page * r_bytes, off, rows * r_bytes);
+                off += rows * r_bytes;
             }
         }
 
@@ -170,7 +187,7 @@ pub fn States(comptime mdl: type) type {
             const x = if (p.side) |*x| x else return error.NoSnapshotRoom;
             const k = try gpa.create(Saved);
             errdefer gpa.destroy(k);
-            k.* = .{ .at = at, .lease = try p.take(bytes(at) / page) };
+            k.* = .{ .at = at, .lease = try p.take(bytesFor(m, at) / page) };
             errdefer p.pages.finish(&k.lease);
             try x.begin(main);
             defer x.end(); // copies already queued still read the slot: `main` waits for them as for whole ones

@@ -131,6 +131,7 @@ pub fn Backend(comptime F: type) type {
             snaps: ?Pages = null, // the prompt cache's pages, allocated once inside its budget (snap_ready)
             tapped: ?struct { stream: *const Stream, cut: Cut } = null, // the chunk's tapped marks while its hooks run
             vision: if (has_vision) ?*F.vision.Vision else void = if (has_vision) null else {},
+            stale_images: if (has_vision) std.ArrayList(cuda.DeviceBuffer) else void = if (has_vision) .empty else {},
 
             /// The device bytes `init` allocates: the token and pick rings, metas, each slot's last row and rule.
             pub fn openBytes(slots: usize) usize {
@@ -164,14 +165,24 @@ pub fn Backend(comptime F: type) type {
             /// Makes a paged model's arena of `pages` pages for `extra + 1` slots, and the pool that leases them.
             pub fn attach(x: *Liquid, extra: usize, pages: usize) !void {
                 try x.m.attach(x.s, extra, pages);
-                x.pool = try kv.Pool.init(x.gpa, pages, mdl.page_elems * 2);
+                const pg_bytes = if (@hasDecl(mdl.Model, "pageBytes")) x.m.pageBytes() else mdl.page_elems * 2;
+                x.pool = try kv.Pool.init(x.gpa, pages, pg_bytes);
+            }
+
+            fn drainStaleImages(x: *Liquid) void {
+                if (comptime !has_vision) return;
+                for (x.stale_images.items) |*b| b.free();
+                x.stale_images.clearRetainingCapacity();
             }
 
             pub fn deinit(x: *Liquid) void {
+                x.s.synchronize() catch {};
+                x.drainStaleImages();
+                if (comptime has_vision) x.stale_images.deinit(x.gpa);
                 var it = x.lanes.valueIterator();
                 while (it.next()) |l| {
                     if (x.pool) |*p| p.finish(&l.lease);
-                    if (l.images) |*b| b.free();
+                    if (comptime has_vision) if (l.images) |*b| b.free();
                     l.rows.deinit(x.gpa);
                 }
                 if (x.pool) |*p| p.deinit();
@@ -205,7 +216,7 @@ pub fn Backend(comptime F: type) type {
             }
 
             fn upload(x: *Liquid, dst: u64, bytes: []const u8) !void {
-                try x.d.check(x.d.api.cuMemcpyHtoDAsync_v2(dst, bytes.ptr, bytes.len, x.s.handle), "cuMemcpyHtoDAsync");
+                try cuda.copy_source.enqueue(x.d, dst, bytes, x.s);
             }
 
             /// Rows [row0, row0 + rows) of bf16 `logits` into entries [at, at + rows), row r at `position0 + r`.
@@ -223,9 +234,15 @@ pub fn Backend(comptime F: type) type {
             /// Entries [at, at + out.len) as tokens, after the stream's work; a non-finite pick is an error.
             fn tokens(x: *Liquid, at: usize, out: []u32) !void {
                 try x.s.synchronize();
+                x.drainStaleImages();
+                var any_greedy = false;
+                var any_sampled = false;
+                for (x.greedy[at..][0..out.len]) |g| {
+                    if (g) any_greedy = true else any_sampled = true;
+                }
                 var picks: [round_rows]Pick = undefined;
-                try x.tok.download(at * 4, std.mem.sliceAsBytes(out));
-                try x.picks.download(at * @sizeOf(Pick), std.mem.sliceAsBytes(picks[0..out.len]));
+                if (any_sampled) try x.tok.download(at * 4, std.mem.sliceAsBytes(out));
+                if (any_greedy) try x.picks.download(at * @sizeOf(Pick), std.mem.sliceAsBytes(picks[0..out.len]));
                 for (out, picks[0..out.len], x.greedy[at..][0..out.len]) |*t, p, g| if (g) {
                     if (p.nonfinite != 0) return error.NonFiniteLogits;
                     t.* = p.token;
@@ -332,7 +349,12 @@ pub fn Backend(comptime F: type) type {
                 if (comptime has_vision) if (s.images.len > 0) {
                     const v = x.vision.?;
                     try F.vision.validate(s.images, p.len, v.limits.image_tokens, v.limits.max_images);
-                    if (l.images) |*b| b.free();
+                    if (comptime has_vision) if (l.images) |*b| {
+                        x.s.synchronize() catch {};
+                        x.drainStaleImages();
+                        b.free();
+                        l.images = null;
+                    };
                     l.images = null;
                     var total_img_tokens: usize = 0;
                     for (s.images) |im| total_img_tokens += im.tokens;
@@ -418,8 +440,10 @@ pub fn Backend(comptime F: type) type {
                 if (done) {
                     try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(l.last, x.m.s.logits, cfg.vocab * 2, x.s.handle), "cuMemcpyDtoDAsync");
                     if (comptime has_vision) if (l.images) |*b| {
-                        try x.s.synchronize();
-                        b.free();
+                        x.stale_images.append(x.gpa, b.*) catch {
+                            try x.s.synchronize();
+                            b.free();
+                        };
                         l.images = null;
                     };
                 }
@@ -547,8 +571,9 @@ pub fn Backend(comptime F: type) type {
 
             fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
                 const x = self(ptr);
-                const chains = try x.gpa.alloc(fwd.Chain, windows.len);
-                defer x.gpa.free(chains);
+                if (windows.len > round_rows) return error.RoundTooWide;
+                var chains_buf: [round_rows]fwd.Chain = undefined;
+                const chains = chains_buf[0..windows.len];
                 var total: usize = 0;
                 for (windows, chains) |w, *c| {
                     if (w.held != 0) return error.NoHeldDrafts; // no draft head: every draft comes from the host
@@ -621,7 +646,12 @@ pub fn Backend(comptime F: type) type {
                         p.finish(&l.lease);
                         x.m.unmapPages(l.slot);
                     }
-                    if (l.images) |*b| b.free();
+                    if (comptime has_vision) if (l.images) |*b| {
+                        x.s.synchronize() catch {};
+                        x.drainStaleImages();
+                        b.free();
+                        l.images = null;
+                    };
                     x.free[l.slot] = true;
                     l.rows.deinit(x.gpa);
                     if (x.lanes.count() == 0) x.report();

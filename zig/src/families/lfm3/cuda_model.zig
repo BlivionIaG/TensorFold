@@ -21,6 +21,10 @@ pub const sliding_layers = count(.sliding_attention);
 /// Elements a KV row holds (4 heads of 128) and a page holds over every full layer's keys and values.
 pub const kv_width = c.kv_heads * c.head_dim;
 pub const page_elems = full_layers * 2 * kern.page * kv_width;
+/// INT8 KV cache layout: [512 int8 | 4 f32 head scales] = 528 bytes per KV row; split-K partials capped at 16 splits.
+pub const kv_row_bytes_i8: usize = kv_width + c.kv_heads * 4;
+pub const page_bytes_i8: usize = full_layers * 2 * kern.page * kv_row_bytes_i8;
+pub const kv_i8_max_splits: usize = 16;
 /// A conv state's rows: the taps before the current row.
 pub const state_rows = c.conv_taps - 1;
 /// Elements a slot's conv states hold: six bx rows a conv layer.
@@ -72,6 +76,7 @@ pub const Model = struct {
     context: usize, // positions a slot holds: whole pages
     slots: usize,
     paged: bool = false, // slots lease pages of the core pool (attach makes the arena), else each owns a window
+    kv_i8: bool = false, // full-attention KV stored as 528 B/row INT8 + 4x f32 head scales
     pages: usize = 0, // pages in the arena
     arena: u64 = 0, // [pages][full layer][K, V][512][kv_width] bf16
     table: u64 = 0, // int32 [slots][pages a slot]: slot s's page ids in position order
@@ -130,6 +135,30 @@ pub const Model = struct {
         return .{ m.ringOf((i - 1) / 2, (i - 1) % 2 == 1) + slot * ring_bytes, ring_bytes };
     }
 
+    pub fn kvI8FromEnv(w: *const wts.Weights) bool {
+        if (std.c.getenv("TF_LFM3_KV_I8")) |p| {
+            const raw = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
+            if (raw.len > 0) return !std.mem.eql(u8, raw, "0") and !std.ascii.eqlIgnoreCase(raw, "false");
+        }
+        return w.head == .hi2_i8 or wts.modeFromEnv() == .int8;
+    }
+
+    pub fn rowBytes(m: *const Model) usize {
+        return if (m.kv_i8) kv_row_bytes_i8 else kv_width * 2;
+    }
+
+    pub fn pageBytes(m: *const Model) usize {
+        return if (m.kv_i8) page_bytes_i8 else page_elems * 2;
+    }
+
+    pub fn streamBytesFor(m: *const Model, context: usize) usize {
+        return positions(context) / kern.page * m.pageBytes() + fixed_bytes;
+    }
+
+    pub fn decodeSplits(m: *const Model) usize {
+        return @min(m.perSlot(), kv_i8_max_splits);
+    }
+
     /// Bytes one stream's caches take at `context` positions: its pages, conv states and rings.
     pub fn streamBytes(context: usize) usize {
         return positions(context) / kern.page * page_elems * 2 + fixed_bytes;
@@ -137,7 +166,7 @@ pub const Model = struct {
 
     /// What the host's pool plans: a stream's conv states, rings and table row, a token its rows of the six layers.
     pub fn layout(m: *const Model) kv.Layout {
-        return kv.Layout.ofRows(.{ .kind = .full, .row = kv_width * 2 * 2, .layers = full_layers }, kern.page, fixed_bytes + m.perSlot() * 4, 0);
+        return kv.Layout.ofRows(.{ .kind = .full, .row = m.rowBytes() * 2, .layers = full_layers }, kern.page, fixed_bytes + m.perSlot() * 4, 0);
     }
 
     /// Slots a backend holds: the model's, or (paged) as many as a round takes.
@@ -170,7 +199,7 @@ pub const Model = struct {
 
     /// `slots` streams, each owning a window of pages; paged: one slot's states now, `attach` makes the pages.
     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const wts.Weights, k: *const kern.Kernels, context: usize, slots: usize, paged: bool) !Model {
-        var m: Model = .{ .gpa = gpa, .d = d, .w = w, .context = positions(context), .slots = if (paged) 1 else slots, .paged = paged };
+        var m: Model = .{ .gpa = gpa, .d = d, .w = w, .context = positions(context), .slots = if (paged) 1 else slots, .paged = paged, .kv_i8 = kvI8FromEnv(w) };
         errdefer m.deinit();
         try m.build(s, k);
         return m;
@@ -178,7 +207,7 @@ pub const Model = struct {
 
     /// The device bytes `init` allocates for these sizes, counted by the same path without allocating.
     pub fn openBytes(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const wts.Weights, k: *const kern.Kernels, context: usize, slots: usize, paged: bool) !usize {
-        var m: Model = .{ .gpa = gpa, .d = d, .w = w, .context = positions(context), .slots = if (paged) 1 else slots, .paged = paged, .planned = 0 };
+        var m: Model = .{ .gpa = gpa, .d = d, .w = w, .context = positions(context), .slots = if (paged) 1 else slots, .paged = paged, .kv_i8 = kvI8FromEnv(w), .planned = 0 };
         defer m.deinit();
         try m.build(s, k);
         return m.planned.?;
@@ -196,8 +225,9 @@ pub const Model = struct {
         m.caps = &.{};
         m.slots = extra + 1;
         m.pages = pool;
-        m.arena = try m.alloc(pool * page_elems * 2);
-        try m.d.check(m.d.api.cuMemsetD8Async(m.arena, 0, pool * page_elems * 2, s.handle), "cuMemsetD8Async");
+        const arena_bytes = pool * m.pageBytes();
+        m.arena = try m.alloc(arena_bytes);
+        try m.d.check(m.d.api.cuMemsetD8Async(m.arena, 0, arena_bytes, s.handle), "cuMemsetD8Async");
         try m.makeSlots(s);
         try s.synchronize();
     }
@@ -273,12 +303,12 @@ pub const Model = struct {
 
     fn build(m: *Model, s: cuda.Stream, k: *const kern.Kernels) !void {
         if (!m.paged) m.pages = m.slots * m.perSlot();
-        if (m.pages > 0) m.arena = try m.alloc(m.pages * page_elems * 2);
+        if (m.pages > 0) m.arena = try m.alloc(m.pages * m.pageBytes());
         try m.makeSlots(s);
         for (&m.inv) |*p| p.* = try m.alloc(c.head_dim / 2 * 4);
         const r = prompt_rows;
         const h = c.hidden;
-        const parts = round_rows * m.chunks() * c.query_heads;
+        const parts = round_rows * (if (m.kv_i8) m.decodeSplits() else m.chunks()) * c.query_heads;
         // Pack ids, pos, slot, off, meta into one 256-aligned buffer for a single pinned H2D DMA transfer.
         const meta_base = try m.alloc(4 * r * 4 + round_rows * 4);
         const commit_base = try m.alloc(2 * std.mem.alignForward(usize, round_rows * 4, 256));
@@ -327,7 +357,7 @@ pub const Model = struct {
 
     /// Full layer a's key (or value) cache as the kernels take it: its part of page 0.
     pub fn cache(m: *const Model, a: usize, value: bool) u64 {
-        return m.arena + ((2 * a + @intFromBool(value)) * kern.page * kv_width) * 2;
+        return m.arena + (2 * a + @intFromBool(value)) * kern.page * m.rowBytes();
     }
 
     /// Sliding layer l's key (or value) rings: [slots][ring][kv_width], slot s's at s * ring rows.
@@ -396,6 +426,7 @@ test "RoPE tables: full layers rotate 32 pairs at theta 1e6 over the full head d
 
 test "the pool's layout: 12 KiB a token, a stream's conv states, rings and table row fixed" {
     var m: Model = undefined;
+    m.kv_i8 = false;
     m.context = Model.positions(32768);
     const l = m.layout();
     try std.testing.expectEqual(@as(u64, 6 << 20), l.pageBytes());
@@ -406,6 +437,21 @@ test "the pool's layout: 12 KiB a token, a stream's conv states, rings and table
     const p = try kv.plan(l, .{ .room = 20 << 30, .engine = 0, .lanes = 8, .cache = 4 << 30, .window = 32768 + 16, .engine_paged = true });
     try std.testing.expectEqual(@as(u32, 8), p.lanes);
     try std.testing.expect(p.pages >= l.pages(32768 + 16));
+}
+
+test "INT8 KV layout halves page bytes, caps decode splits at 16, and fits 8 streams at 262144 ctx" {
+    var m: Model = undefined;
+    m.kv_i8 = true;
+    m.context = Model.positions(262144);
+    try std.testing.expectEqual(@as(usize, 528), m.rowBytes());
+    try std.testing.expectEqual(@as(usize, 3_244_032), m.pageBytes());
+    try std.testing.expectEqual(@as(usize, 16), m.decodeSplits());
+    const l = m.layout();
+    try std.testing.expectEqual(@as(u64, 3_244_032), l.pageBytes());
+    try std.testing.expectEqual(@as(u64, 6336), l.token_bytes);
+    const p = try kv.plan(l, .{ .room = 20 << 30, .engine = 0, .lanes = 8, .cache = 1 << 30, .window = 262144, .engine_paged = true });
+    try std.testing.expectEqual(@as(u32, 8), p.lanes);
+    try std.testing.expect(p.pages >= l.pages(262144));
 }
 
 test "leases map a slot's pages in position order; its reach ends at them; an id past the arena is refused" {

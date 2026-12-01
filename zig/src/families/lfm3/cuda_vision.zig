@@ -133,7 +133,7 @@ const Block = struct {
     down: Proj,
     mixer: union(enum) {
         conv: struct { in: Proj, out: Proj, spatial: u64 },
-        attention: struct { q: Proj, k: Proj, v: Proj, out: Proj, q_norm: u64, k_norm: u64 },
+        attention: struct { qkv: Proj, out: Proj, q_norm: u64, k_norm: u64 },
     },
 };
 
@@ -171,9 +171,7 @@ pub const Vision = struct {
     x: u64 = 0,
     r: u64 = 0,
     y: u64 = 0,
-    q: u64 = 0,
-    k_buf: u64 = 0,
-    v_buf: u64 = 0,
+    qkv: u64 = 0,
     bcx: u64 = 0,
     gate_up: u64 = 0,
     act: u64 = 0,
@@ -269,9 +267,7 @@ pub const Vision = struct {
                         .spatial = try v.uploadRaw(cv.spatial.bytes),
                     } },
                     .attention => |a| .{ .attention = .{
-                        .q = try v.loadLinear(s, stage, &.{a.q}, layout.width, layout.width, as_i8),
-                        .k = try v.loadLinear(s, stage, &.{a.k}, 512, layout.width, as_i8),
-                        .v = try v.loadLinear(s, stage, &.{a.v}, 512, layout.width, as_i8),
+                        .qkv = try v.loadLinear(s, stage, &.{ a.q, a.k, a.v }, 2 * layout.width, layout.width, as_i8),
                         .out = try v.loadLinear(s, stage, &.{a.out}, layout.width, layout.width, as_i8),
                         .q_norm = try v.uploadRaw(a.q_norm.bytes),
                         .k_norm = try v.uploadRaw(a.k_norm.bytes),
@@ -287,9 +283,7 @@ pub const Vision = struct {
         v.x = try v.alloc(max_p * layout.width * 2);
         v.r = try v.alloc(max_p * layout.width * 2);
         v.y = try v.alloc(max_p * layout.width * 2);
-        v.q = try v.alloc(max_p * layout.width * 2);
-        v.k_buf = try v.alloc(max_p * 512 * 2);
-        v.v_buf = try v.alloc(max_p * 512 * 2);
+        v.qkv = try v.alloc(max_p * 2 * layout.width * 2);
         v.bcx = try v.alloc(max_p * 3 * layout.width * 2);
         v.gate_up = try v.alloc(max_p * 2 * layout.intermediate * 2);
         v.act = try v.alloc(max_p * layout.intermediate * 2);
@@ -345,34 +339,51 @@ pub const Vision = struct {
         const patches_n = std.math.mul(usize, gh, gw) catch return error.BadLfm3ImageShape;
         if (patches_n > @as(usize, v.limits.image_tokens) * 4 or pixels.len != patches_n * patch_width) return error.BadLfm3ImageShape;
         const tokens = patches_n / 4;
-        for (pixels, v.host_bf16[0..pixels.len]) |px, *dst| {
-            if (!std.math.isFinite(px)) return error.NonfiniteLfm3Image;
-            dst.* = bf16_round.bits(px);
+        var pi: usize = 0;
+        const n8 = pixels.len & ~@as(usize, 7);
+        while (pi < n8) : (pi += 8) {
+            const fv: @Vector(8, f32) = pixels[pi..][0..8].*;
+            const bits: @Vector(8, u32) = @bitCast(fv);
+            const exp_mask: @Vector(8, u32) = @splat(0x7f80_0000);
+            if (@reduce(.Or, (bits & exp_mask) == exp_mask)) return error.NonfiniteLfm3Image;
+            const sixteen: @Vector(8, u5) = @splat(16);
+            const rounded = (bits + @as(@Vector(8, u32), @splat(0x7fff)) + ((bits >> sixteen) & @as(@Vector(8, u32), @splat(1)))) >> sixteen;
+            const out_v: @Vector(8, u16) = @truncate(rounded);
+            v.host_bf16[pi..][0..8].* = out_v;
         }
-        try v.d.check(v.d.api.cuMemcpyHtoDAsync_v2(v.patches, v.host_bf16.ptr, pixels.len * 2, s.handle), "cuMemcpyHtoDAsync");
+        while (pi < pixels.len) : (pi += 1) {
+            const px = pixels[pi];
+            if (!std.math.isFinite(px)) return error.NonfiniteLfm3Image;
+            v.host_bf16[pi] = bf16_round.bits(px);
+        }
+        try cuda.copy_source.enqueue(v.d, v.patches, std.mem.sliceAsBytes(v.host_bf16[0..pixels.len]), s);
 
         try v.project(s, v.patches, v.patch_w, v.r, patches_n);
         try v.k.visionRms(s, v.r, v.norm_w, v.h, patches_n);
         const use_i8 = v.mode == .int8;
         const scale_p = v.hi2_scratch + align256(patches_n * layout.width);
+        var r_pending: ?u64 = null;
         for (v.blocks) |blk| {
             if (use_i8) {
-                try v.k.addRmsQuantI8(s, null, v.h, null, blk.operator_norm, null, v.hi2_scratch, scale_p, null, 0, 0, patches_n, layout.width, 1e-5);
+                try v.k.addRmsQuantI8(s, r_pending, v.h, null, blk.operator_norm, null, v.hi2_scratch, scale_p, null, 0, 0, patches_n, layout.width, 1e-5);
             } else {
                 try v.k.visionRms(s, v.h, blk.operator_norm, v.x, patches_n);
             }
             switch (blk.mixer) {
                 .conv => |cv| {
                     try v.projectPre(s, v.x, cv.in, v.bcx, patches_n);
-                    try v.k.visionConv3x3(s, v.bcx, cv.spatial, v.y, gh, gw, patches_n);
-                    try v.project(s, v.y, cv.out, v.r, patches_n);
+                    if (use_i8) {
+                        try v.k.visionConv3x3QuantI8(s, v.bcx, cv.spatial, v.hi2_scratch, gh, gw, patches_n);
+                        try v.projectPre(s, v.y, cv.out, v.r, patches_n);
+                    } else {
+                        try v.k.visionConv3x3(s, v.bcx, cv.spatial, v.y, gh, gw, patches_n);
+                        try v.project(s, v.y, cv.out, v.r, patches_n);
+                    }
                 },
                 .attention => |a| {
-                    try v.projectPre(s, v.x, a.q, v.q, patches_n);
-                    try v.projectPre(s, v.x, a.k, v.k_buf, patches_n);
-                    try v.projectPre(s, v.x, a.v, v.v_buf, patches_n);
-                    try v.k.visionQkRope(s, v.q, v.k_buf, a.q_norm, a.k_norm, gw, patches_n);
-                    try v.k.visionAttention(s, v.q, v.k_buf, v.v_buf, v.y, @intCast(patches_n));
+                    try v.projectPre(s, v.x, a.qkv, v.qkv, patches_n);
+                    try v.k.visionQkRopePacked(s, v.qkv, a.q_norm, a.k_norm, gw, patches_n);
+                    try v.k.visionAttentionPacked(s, v.qkv, v.y, @intCast(patches_n));
                     try v.project(s, v.y, a.out, v.r, patches_n);
                 },
             }
@@ -381,7 +392,7 @@ pub const Vision = struct {
                 try v.projectPre(s, v.x, blk.gate_up, v.gate_up, patches_n);
                 try v.k.siluMulQuantI8(s, v.gate_up, v.hi2_scratch, patches_n, layout.intermediate);
                 try v.projectPre(s, v.act, blk.down, v.r, patches_n);
-                try v.k.visionAdd(s, v.r, v.h, patches_n * layout.width);
+                r_pending = v.r;
             } else {
                 try v.k.visionAdd(s, v.r, v.h, patches_n * layout.width);
                 try v.k.visionRms(s, v.h, blk.ffn_norm, v.x, patches_n);
@@ -391,16 +402,17 @@ pub const Vision = struct {
                 try v.k.visionAdd(s, v.r, v.h, patches_n * layout.width);
             }
         }
-        try v.k.visionLayerNorm(s, v.h, v.projector_norm, v.projector_norm_bias, v.x, patches_n);
-        try v.project(s, v.x, v.linear1, v.projected, tokens);
         if (use_i8) {
+            try v.k.visionLayerNormMerge4QuantI8(s, v.h, r_pending, v.projector_norm, v.projector_norm_bias, v.hi2_scratch, tokens);
+            try v.projectPre(s, v.x, v.linear1, v.projected, tokens);
             try v.k.visionBiasGeluQuantI8(s, v.projected, v.bias1, v.hi2_scratch, tokens, 4096);
             try v.projectPre(s, v.projected, v.linear2, out, tokens);
         } else {
+            try v.k.visionLayerNorm(s, v.h, v.projector_norm, v.projector_norm_bias, v.x, patches_n);
+            try v.project(s, v.x, v.linear1, v.projected, tokens);
             try v.k.visionBiasGelu(s, v.projected, v.bias1, tokens, 4096);
             try v.project(s, v.projected, v.linear2, out, tokens);
         }
         try v.k.visionBiasAdd(s, out, v.bias2, tokens, 2048);
-        try s.synchronize(); // ensures v.host_bf16 is free before any subsequent image call
     }
 };

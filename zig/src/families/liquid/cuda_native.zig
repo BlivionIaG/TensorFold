@@ -150,13 +150,14 @@ pub fn Native(comptime F: type) type {
             errdefer own.m.deinit();
             own.lb = try be.Liquid.init(gpa, ctx.d, &own.m, &own.k, own.s);
             errdefer own.lb.deinit();
+            const stream_bytes = if (@hasDecl(mdl.Model, "streamBytesFor")) own.m.streamBytesFor(context) else mdl.Model.streamBytes(context);
             if (comptime has_vision) {
                 own.lb.vision = own.v;
                 return .{
                     .backend = own.lb.backend(),
                     .facts = own.lb.facts(),
                     .rows = be.max_window,
-                    .stream_bytes = mdl.Model.streamBytes(context),
+                    .stream_bytes = stream_bytes,
                     .free_streams = @intCast(n),
                     .ctx = own,
                     .deinit = release,
@@ -169,7 +170,7 @@ pub fn Native(comptime F: type) type {
                 .backend = own.lb.backend(),
                 .facts = own.lb.facts(),
                 .rows = be.max_window,
-                .stream_bytes = mdl.Model.streamBytes(context),
+                .stream_bytes = stream_bytes,
                 .free_streams = @intCast(n),
                 .ctx = own,
                 .deinit = release,
@@ -193,7 +194,8 @@ pub fn Native(comptime F: type) type {
         }
 
         /// Bytes a state at `at` prompt tokens takes: whole snapshot pages.
-        pub fn snap_bytes(_: *anyopaque, at: u32) u64 {
+        pub fn snap_bytes(ptr: *anyopaque, at: u32) u64 {
+            if (@hasDecl(snap, "bytesFor")) return snap.bytesFor(lfm(ptr).m, at);
             return snap.bytes(at);
         }
 
@@ -218,7 +220,7 @@ pub fn Native(comptime F: type) type {
         }
 
         pub fn snap_reuses(ptr: *anyopaque, at: u32) bool {
-            return snap_spare(ptr) >= snap.bytes(at);
+            return snap_spare(ptr) >= snap_bytes(ptr, at);
         }
 
         /// The prompt pass stands at `at` (a chunk end or a mark): copy the stream's caches there.

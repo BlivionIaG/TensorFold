@@ -7,6 +7,7 @@ const kern = @import("cuda_kernels.zig");
 const S = liquid.snap.States(mdl);
 pub const Saved = S.Saved;
 pub const bytes = S.bytes;
+pub const bytesFor = S.bytesFor;
 pub const save = S.save;
 pub const restore = S.restore;
 pub const drop = S.drop;
@@ -28,6 +29,7 @@ const Count = struct {
 
 fn fake(ids: []u32, caps: []usize) mdl.Model {
     var m: mdl.Model = undefined;
+    m.kv_i8 = false;
     m.context = 4 * kern.page;
     m.slots = caps.len;
     m.arena = 1 << 40;
