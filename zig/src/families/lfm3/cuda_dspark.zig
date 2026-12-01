@@ -406,6 +406,7 @@ const Context = struct {
     full_cap: usize,
     max_cap: usize,
     kv_i8: bool,
+    start: u64 = 0,
     end: u64 = 0,
     held: [max_block]u32 = undefined,
     probs: [max_block]f32 = @splat(0),
@@ -544,6 +545,7 @@ pub const Drafter = struct {
     base_kc_ptrs: u64,
     base_vc_ptrs: u64,
     anchor_pos_dev: u64,
+    start_pos_dev: u64,
     entries: std.AutoHashMapUnmanaged(*Stream, *Context) = .empty,
     free_contexts: std.ArrayList(*Context) = .empty,
 
@@ -601,6 +603,7 @@ pub const Drafter = struct {
             align256(draft_layers * max_batch * 8), // base_kc_ptrs
             align256(draft_layers * max_batch * 8), // base_vc_ptrs
             align256(max_batch * 4), // anchor_pos_dev
+            align256(max_batch * 4), // start_pos_dev
         };
         var total: usize = 0;
         inline for (sizes) |sz| total += sz;
@@ -656,6 +659,7 @@ pub const Drafter = struct {
             .base_kc_ptrs = nextPtr(&at, sizes[22]),
             .base_vc_ptrs = nextPtr(&at, sizes[23]),
             .anchor_pos_dev = nextPtr(&at, sizes[24]),
+            .start_pos_dev = nextPtr(&at, sizes[25]),
         };
         if (!@import("builtin").is_test) {
             std.log.info(
@@ -723,6 +727,7 @@ pub const Drafter = struct {
     }
 
     fn absorbOne(dr_p: *Drafter, ctx: *Context, taps_buf: u64, start_pos: u64, rows: usize) !void {
+        if (ctx.end == 0) ctx.start = start_pos;
         try ctx.ensureCap(dr_p.d, dr_p.s, @intCast(start_pos + rows));
         const use_i8 = dr_p.w.fc == .hi2_i8;
         const tap_row_bytes = num_taps * hidden * 2;
@@ -774,6 +779,7 @@ pub const Drafter = struct {
 
             var ctxs: [max_batch]*Context = undefined;
             var anchors_host: [max_batch]i32 = undefined;
+            var starts_host: [max_batch]i32 = undefined;
             var ids_host: [max_batch * max_block]i32 = undefined;
             var pos_host: [max_batch * max_block]i32 = undefined;
             var kc_ptrs_host: [draft_layers * max_batch]u64 = undefined;
@@ -788,6 +794,7 @@ pub const Drafter = struct {
                 ctxs[b] = ctx;
                 const anchor_pos: usize = @intCast(ctx.end);
                 anchors_host[b] = @intCast(anchor_pos);
+                starts_host[b] = @intCast(ctx.start);
                 ids_host[b * bs] = @intCast(item.pending);
                 pos_host[b * bs] = @intCast(anchor_pos);
                 for (1..bs) |j| {
@@ -806,6 +813,7 @@ pub const Drafter = struct {
             try cuda.copy_source.enqueue(dr_p.d, dr_p.blk_ids, std.mem.sliceAsBytes(ids_host[0..total_rows]), dr_p.s);
             try cuda.copy_source.enqueue(dr_p.d, dr_p.blk_pos, std.mem.sliceAsBytes(pos_host[0..total_rows]), dr_p.s);
             try cuda.copy_source.enqueue(dr_p.d, dr_p.anchor_pos_dev, std.mem.sliceAsBytes(anchors_host[0..batch]), dr_p.s);
+            try cuda.copy_source.enqueue(dr_p.d, dr_p.start_pos_dev, std.mem.sliceAsBytes(starts_host[0..batch]), dr_p.s);
             try cuda.copy_source.enqueue(dr_p.d, dr_p.base_kc_ptrs, std.mem.sliceAsBytes(kc_ptrs_host[0 .. draft_layers * batch]), dr_p.s);
             try cuda.copy_source.enqueue(dr_p.d, dr_p.base_vc_ptrs, std.mem.sliceAsBytes(vc_ptrs_host[0 .. draft_layers * batch]), dr_p.s);
             try cuda.copy_source.enqueue(dr_p.d, dr_p.walk_ids, std.mem.sliceAsBytes(walk_host[0 .. batch * walk_stride]), dr_p.s);
@@ -863,6 +871,7 @@ pub const Drafter = struct {
                     dr_p.blk_kv + kv_width * 2,
                     dr_p.blk_att,
                     dr_p.anchor_pos_dev,
+                    dr_p.start_pos_dev,
                     2 * kv_width,
                     bs,
                     batch,
@@ -992,6 +1001,7 @@ pub const Drafter = struct {
         if (dr_p.entries.contains(stream)) return error.DSparkStreamAlreadyOpen;
         const entry = if (dr_p.free_contexts.items.len > 0) blk: {
             const c = dr_p.free_contexts.pop().?;
+            c.start = 0;
             c.end = 0;
             c.count = 0;
             break :blk c;
@@ -1014,6 +1024,7 @@ pub const Drafter = struct {
             dr_p.s.synchronize() catch {};
             const c = kv.value;
             if (c.full_cap <= pool_max_full_cap and dr_p.free_contexts.items.len < max_batch) {
+                c.start = 0;
                 c.end = 0;
                 c.count = 0;
                 dr_p.free_contexts.append(dr_p.gpa, c) catch {

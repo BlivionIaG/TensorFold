@@ -10,7 +10,7 @@ const B = liquid.lanes.Backend(struct {
     pub const vision = @import("cuda_vision.zig");
     pub const drafter = @import("cuda_dspark.zig");
     pub const text_only = error.Lfm3TextOnly;
-    pub const request_starts = false;
+    pub const request_starts = true;
 });
 
 pub const Liquid = B.Liquid;

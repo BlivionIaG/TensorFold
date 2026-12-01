@@ -24,6 +24,8 @@ pub const default_image_tokens: u32 = @import("cuda_vision.zig").default_budget;
 pub const vision = @import("cuda_vision.zig");
 pub const takes_drafter = true;
 pub const max_segments: u32 = 1;
+/// Cut-invariant prefill enables automatic prefix & message-boundary prompt caching within budget.
+pub const snap_cut_invariant = true;
 pub const explains_open = true;
 pub const prompt_rows = N.prompt_rows;
 pub const snap_lookahead = N.snap_lookahead;

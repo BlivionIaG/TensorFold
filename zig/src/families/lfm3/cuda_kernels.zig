@@ -48,7 +48,9 @@ pub const Kernels = struct {
     win: ?cuda.window_attention.WindowAttention = null,
     pattn: ?Function = null,
     pattn_sm72: Function,
+    pattn_wmma_sm72: Function,
     pattn_i8_sm72: Function,
+    pattn_i8_wmma_sm72: Function,
     wattn_prefill_sm72: Function,
     wattn_decode_sm72: Function,
     kv_write: Function,
@@ -133,7 +135,9 @@ pub const Kernels = struct {
         k.conv = try m[4].function("tf_liquid_conv_7");
         k.commit = try m[4].function("tf_liquid_commit_7");
         k.pattn_sm72 = try m[4].function("tf_lfm3_full_prefill_sm72");
+        k.pattn_wmma_sm72 = try m[4].function("tf_lfm3_full_prefill_wmma_sm72");
         k.pattn_i8_sm72 = try m[4].function("tf_lfm3_full_prefill_i8_sm72");
+        k.pattn_i8_wmma_sm72 = try m[4].function("tf_lfm3_full_prefill_i8_wmma_sm72");
         k.kv_write_i8 = try m[4].function("tf_lfm3_kv_write_i8_segs");
         k.decode_i8_chunk = try m[4].function("tf_lfm3_full_decode_i8_chunk");
         k.decode_i8_merge = try m[4].function("tf_lfm3_full_decode_i8_merge");
@@ -318,6 +322,9 @@ pub const Kernels = struct {
         a.add(scale);
         a.add(pt);
         a.add(@as(i64, @intCast(ps)));
+        if (rows >= 4) {
+            return go(k.pattn_wmma_sm72, s, .{ c.kv_heads, (rows + 15) / 16, 1 }, 128, 0, &a);
+        }
         try go(k.pattn_sm72, s, .{ c.kv_heads, (rows + 1) / 2, 1 }, 256, 0, &a);
     }
 
@@ -339,6 +346,9 @@ pub const Kernels = struct {
         a.add(scale);
         a.add(pt);
         a.add(@as(i64, @intCast(ps_bytes)));
+        if (rows >= 4) {
+            return go(k.pattn_i8_wmma_sm72, s, .{ c.kv_heads, (rows + 15) / 16, 1 }, 128, 0, &a);
+        }
         try go(k.pattn_i8_sm72, s, .{ c.kv_heads, (rows + 1) / 2, 1 }, 256, 0, &a);
     }
 
@@ -589,6 +599,7 @@ pub const Kernels = struct {
         v_blk: u64,
         out: u64,
         anchor_pos_arr: u64,
+        start_pos_arr: u64,
         blk_kv_stride: usize,
         block_size: usize,
         n_streams: usize,
@@ -598,7 +609,7 @@ pub const Kernels = struct {
         kv_i8: bool,
     ) !void {
         var a: Args = .{};
-        for ([_]u64{ q, kc_ptrs, vc_ptrs, k_blk, v_blk, out, anchor_pos_arr }) |v| a.add(v);
+        for ([_]u64{ q, kc_ptrs, vc_ptrs, k_blk, v_blk, out, anchor_pos_arr, start_pos_arr }) |v| a.add(v);
         a.add(int(blk_kv_stride));
         a.add(int(block_size));
         a.add(int(win));
