@@ -3,6 +3,7 @@ const std = @import("std");
 const manifest = @import("manifest.zig");
 const mailbox = @import("mailbox.zig");
 const decoder = @import("decoder.zig");
+const wire = @import("wire.zig");
 
 /// macOS and glibc both provide it; Zig's std.c declares it on some systems only.
 extern "c" fn getentropy(buf: [*]u8, len: usize) c_int;
@@ -38,6 +39,8 @@ pub const StateSink = struct {
     put_fn: *const fn (ptr: *anyopaque, layer: *const manifest.Layer, row_start: u64, rows: u64, bytes: []const u8) anyerror!void,
     commit_fn: *const fn (ptr: *anyopaque, upto: u64, provenance: Provenance) void,
     abort_fn: *const fn (ptr: *anyopaque) void,
+    /// The export's manifest before any of its state: an error refuses it whole (see decoder.Sink.accept_fn).
+    accept_fn: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, m: manifest.Manifest) anyerror!void = null,
 };
 
 /// A provider the lane engine asks before Backend.prefill; the engine owns the stream and the caches throughout.
@@ -64,7 +67,7 @@ pub const PrefillSource = struct {
     }
 };
 
-/// Asks a producer to prefill tokens under a handoff id (an in-band request kind once MCDMA's protocol has one).
+/// Asks a producer to prefill `tokens` under a handoff id; under protocol 2 one token past the prefix rides along.
 pub const Trigger = struct {
     ptr: *anyopaque,
     start_fn: *const fn (ptr: *anyopaque, handoff: [16]u8, tokens: []const u32) anyerror!void,
@@ -77,6 +80,8 @@ pub const Remote = struct {
     client: *mailbox.Client,
     trigger: Trigger,
     model: []const u8,
+    /// 2 to take a producer's recurrent state (MKVH protocol 2); 1 refuses such an export
+    protocol: u16 = 1,
     busy: bool = false,
     next_id: u64 = 1,
     reason: decoder.Reason = .{},
@@ -101,11 +106,14 @@ pub const Remote = struct {
         std.mem.writeInt(u64, id[8..16], r.next_id, .little);
         r.next_id += 1;
         const tokens = prompt[0..@intCast(o.upto)];
-        try r.trigger.start_fn(r.trigger.ptr, id, tokens);
+        // protocol 2's producer prefills the prefix and the next token, exporting the state before that token
+        const extra: u64 = @intFromBool(r.protocol >= wire.recurrent_version);
+        if (o.upto + extra > prompt.len) return error.PrefixTooLong;
+        try r.trigger.start_fn(r.trigger.ptr, id, prompt[0..@intCast(o.upto + extra)]);
         var arena: std.heap.ArenaAllocator = .init(r.gpa);
         defer arena.deinit();
-        const pass: decoder.Sink = .{ .ptr = sink.ptr, .put_fn = sink.put_fn };
-        const got = try decoder.pull(arena.allocator(), r.client, id, .{ .model = r.model, .tokens = tokens }, pass, &r.reason);
+        const pass: decoder.Sink = .{ .ptr = sink.ptr, .put_fn = sink.put_fn, .accept_fn = sink.accept_fn };
+        const got = try decoder.pull(arena.allocator(), r.client, id, .{ .model = r.model, .tokens = tokens, .protocol = r.protocol }, pass, &r.reason);
         if (got.manifest.first_token != 0) return error.PartialPrefix;
         sink.commit_fn(sink.ptr, o.upto, .remote);
     }

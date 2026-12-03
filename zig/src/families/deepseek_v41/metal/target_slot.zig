@@ -4,6 +4,7 @@ const mtl = @import("metal");
 const kv = @import("kv.zig");
 const prompt = @import("prompt.zig");
 const vrows = @import("vision_rows.zig");
+const snapshots = @import("snapshots.zig");
 
 /// A slot: its device state, prompt tail, ids (rows run, the last window's included until its keep) and taps.
 pub const Slot = struct {
@@ -31,6 +32,8 @@ pub const Slot = struct {
     image_rows: ?vrows.Rows = null,
     /// the rows the last prompt took from kept state
     resumed: u32 = 0,
+    /// a state from elsewhere (a hand-off's slot image, the caller's) the next prompt resumes from; never kept
+    landed: ?*const snapshots.Entry = null,
     /// a prompt begun in pieces (prompt_steps.zig) and not yet finished: its rows from `tail.end` are still to run
     filling: bool = false,
     /// a begun prompt's choice logits when a kept state held the whole prompt (its entry may go before `finish`)

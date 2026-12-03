@@ -1,4 +1,4 @@
-//! A handoff's manifest (kv-handoff.md): what each exported layer's page rows hold, as MCDMA's producer writes it.
+//! A handoff's manifest: each layer's page rows (protocol 1, MCDMA's kv-handoff.md) or named whole parts (protocol 2).
 const std = @import("std");
 const wire = @import("wire.zig");
 const Allocator = std.mem.Allocator;
@@ -6,17 +6,40 @@ const Allocator = std.mem.Allocator;
 /// What a dimension of a layer's page array holds.
 pub const Dim = enum { block, token, head, head_dim, kv, kv_head_dim, latent };
 
+/// Protocol 2: what a dimension of a part holds. Its own set, so a page layer's dims stay protocol 1's.
+pub const PartDim = enum { head, value, key, tap, channel };
+
+/// `uint8` is a part's raw bytes (protocol 2 only); a page layer is one of the three float types.
 pub const Dtype = enum {
     bfloat16,
     float16,
     float32,
+    uint8,
 
     pub fn size(d: Dtype) u64 {
-        return if (d == .float32) 4 else 2;
+        return switch (d) {
+            .float32 => 4,
+            .bfloat16, .float16 => 2,
+            .uint8 => 1,
+        };
     }
 };
 
-pub const Kind = enum { attention, mla };
+pub const Kind = enum { attention, mla, recurrent };
+
+/// Protocol 2: one whole tensor of a recurrent layer's state, one DATA frame.
+pub const Part = struct {
+    name: []const u8,
+    shape: []const u64,
+    dims: []const PartDim,
+    dtype: Dtype,
+
+    pub fn bytes(p: Part) u64 {
+        var n: u64 = p.dtype.size();
+        for (p.shape) |d| n *= d;
+        return n;
+    }
+};
 
 /// One layer's exported page array: `shape` with the block dimension cut to the exported rows.
 pub const Layer = struct {
@@ -30,26 +53,40 @@ pub const Layer = struct {
     head_size: u64 = 0,
     latent_size: u64 = 0,
     rope_size: u64 = 0,
+    /// recurrent only: its state, one frame a part, row_start naming the part
+    parts: []const Part = &.{},
 
     pub fn blockDim(l: Layer) usize {
         return std.mem.indexOfScalar(Dim, l.dims, .block).?;
     }
 
+    /// Page rows, or a recurrent layer's parts.
     pub fn rows(l: Layer) u64 {
+        if (l.kind == .recurrent) return l.parts.len;
         return l.shape[l.blockDim()];
     }
 
     /// Bytes of one page row: every dimension but the block one, times the element size.
     pub fn rowBytes(l: Layer) u64 {
+        if (l.kind == .recurrent) return 0; // parts differ in size: frameBytes
         var n: u64 = l.dtype.size();
         for (l.shape, l.dims) |size, dim| {
             if (dim != .block) n *= size;
         }
         return n;
     }
+
+    /// A DATA frame's bytes for rows [row_start, row_start + count): whole page rows, or one recurrent part.
+    pub fn frameBytes(l: Layer, row_start: u64, count: u64) ?u64 {
+        if (l.kind != .recurrent) return std.math.mul(u64, count, l.rowBytes()) catch null;
+        if (count != 1 or row_start >= l.parts.len) return null;
+        return l.parts[@intCast(row_start)].bytes();
+    }
 };
 
 pub const Manifest = struct {
+    /// 2 when a layer is recurrent
+    protocol: u16 = wire.version,
     handoff: [16]u8,
     model: []const u8,
     prompt_tokens: u64,
@@ -60,6 +97,8 @@ pub const Manifest = struct {
     tp_size: u64,
     layers: []const Layer,
     frames: u64,
+    /// protocol 2: the parts' byte layout when it is an engine's own (empty: the plan's neutral parts)
+    layout: []const u8 = "",
 
     pub fn layerByIndex(m: Manifest, index: u32) ?*const Layer {
         for (m.layers) |*l| {
@@ -73,11 +112,20 @@ pub const Error = error{ BadManifest, OutOfMemory, WriteFailed };
 
 /// json.dumps(manifest) with Python's defaults (", " and ": ", ASCII escapes) in export.py's key order.
 pub fn write(m: Manifest, w: *std.Io.Writer) Error!void {
-    try w.print("{{\"protocol\": {d}, \"handoff\": \"{s}\", \"model\": ", .{ wire.version, std.fmt.bytesToHex(m.handoff, .lower) });
+    // a layout tag and recurrent layers are protocol 2's: refused before a byte is written
+    if (m.protocol < wire.recurrent_version) {
+        if (m.layout.len > 0) return error.BadManifest;
+        for (m.layers) |l| if (l.kind == .recurrent) return error.BadManifest;
+    }
+    try w.print("{{\"protocol\": {d}, \"handoff\": \"{s}\", \"model\": ", .{ m.protocol, std.fmt.bytesToHex(m.handoff, .lower) });
     try writeString(w, m.model);
     try w.print(", \"prompt_tokens\": {d}, \"first_token\": {d}, \"token_sha256\": \"{s}\", \"block_size\": {d}, \"tp_rank\": {d}, \"tp_size\": {d}, \"layers\": [", .{ m.prompt_tokens, m.first_token, m.token_sha256, m.block_size, m.tp_rank, m.tp_size });
     for (m.layers, 0..) |l, i| {
         if (i > 0) try w.writeAll(", ");
+        if (l.kind == .recurrent) {
+            try writeRecurrent(l, w);
+            continue;
+        }
         try w.print("{{\"index\": {d}, \"kind\": \"{s}\", \"shape\": [", .{ l.index, @tagName(l.kind) });
         for (l.shape, 0..) |s, j| try w.print("{s}{d}", .{ if (j > 0) ", " else "", s });
         try w.writeAll("], \"dims\": [");
@@ -89,7 +137,28 @@ pub fn write(m: Manifest, w: *std.Io.Writer) Error!void {
             try w.print("\"heads\": {d}, \"total_heads\": {d}, \"head_size\": {d}}}", .{ l.heads, l.total_heads, l.head_size });
         }
     }
-    try w.print("], \"frames\": {d}}}", .{m.frames});
+    try w.print("], \"frames\": {d}", .{m.frames});
+    if (m.layout.len > 0) {
+        try w.writeAll(", \"layout\": ");
+        try writeString(w, m.layout);
+    }
+    try w.writeByte('}');
+}
+
+/// Protocol 2's recurrent layer: its index and kind, then each part's name, shape, dims and dtype.
+fn writeRecurrent(l: Layer, w: *std.Io.Writer) Error!void {
+    try w.print("{{\"index\": {d}, \"kind\": \"recurrent\", \"parts\": [", .{l.index});
+    for (l.parts, 0..) |p, j| {
+        if (j > 0) try w.writeAll(", ");
+        try w.writeAll("{\"name\": ");
+        try writeString(w, p.name);
+        try w.writeAll(", \"shape\": [");
+        for (p.shape, 0..) |x, k| try w.print("{s}{d}", .{ if (k > 0) ", " else "", x });
+        try w.writeAll("], \"dims\": [");
+        for (p.dims, 0..) |d, k| try w.print("{s}\"{s}\"", .{ if (k > 0) ", " else "", @tagName(d) });
+        try w.print("], \"dtype\": \"{s}\"}}", .{@tagName(p.dtype)});
+    }
+    try w.writeAll("]}");
 }
 
 /// A JSON string as Python's json.dumps escapes it with ensure_ascii.
@@ -115,15 +184,22 @@ fn writeString(w: *std.Io.Writer, s: []const u8) Error!void {
     try w.writeByte('"');
 }
 
-/// Parse and check a manifest; strings and arrays live in `arena`.
+/// Parse and check a manifest as a protocol 1 reader; strings and arrays live in `arena`.
 pub fn parse(arena: Allocator, bytes: []const u8) Error!Manifest {
+    return parseUpTo(arena, bytes, wire.version);
+}
+
+/// As parse, accepting protocols 1 to `most`; only protocol 2 may hold a recurrent layer or a layout.
+pub fn parseUpTo(arena: Allocator, bytes: []const u8, most: u16) Error!Manifest {
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.BadManifest,
     };
     const o = asObject(root) orelse return error.BadManifest;
-    if (try int(o, "protocol") != wire.version) return error.BadManifest;
+    const protocol = try int(o, "protocol");
+    if (protocol < wire.version or protocol > most) return error.BadManifest;
     var m: Manifest = .{
+        .protocol = @intCast(protocol),
         .handoff = undefined,
         .model = try str(o, "model"),
         .prompt_tokens = try int(o, "prompt_tokens"),
@@ -146,13 +222,21 @@ pub fn parse(arena: Allocator, bytes: []const u8) Error!Manifest {
     const list = (o.get("layers") orelse return error.BadManifest);
     if (list != .array) return error.BadManifest;
     const layers = try arena.alloc(Layer, list.array.items.len);
-    for (list.array.items, layers) |item, *l| l.* = try parseLayer(arena, item);
+    for (list.array.items, layers) |item, *l| {
+        l.* = try parseLayer(arena, item);
+        if (l.kind == .recurrent and m.protocol < wire.recurrent_version) return error.BadManifest;
+    }
     m.layers = layers;
+    if (o.get("layout")) |v| {
+        if (m.protocol < wire.recurrent_version or v != .string or v.string.len == 0) return error.BadManifest;
+        m.layout = v.string;
+    }
     return m;
 }
 
 fn parseLayer(arena: Allocator, v: std.json.Value) Error!Layer {
     const o = asObject(v) orelse return error.BadManifest;
+    if (std.mem.eql(u8, try str(o, "kind"), "recurrent")) return parseRecurrent(arena, o);
     const shape_v = o.get("shape") orelse return error.BadManifest;
     const dims_v = o.get("dims") orelse return error.BadManifest;
     if (shape_v != .array or dims_v != .array or shape_v.array.items.len != dims_v.array.items.len) return error.BadManifest;
@@ -176,6 +260,7 @@ fn parseLayer(arena: Allocator, v: std.json.Value) Error!Layer {
         .dims = dims,
         .dtype = std.meta.stringToEnum(Dtype, try str(o, "dtype")) orelse return error.BadManifest,
     };
+    if (l.dtype == .uint8) return error.BadManifest; // raw bytes are a part's, never a page row's
     if (kind == .mla) {
         l.latent_size = try int(o, "latent_size");
         l.rope_size = try int(o, "rope_size");
@@ -198,6 +283,33 @@ fn parseLayer(arena: Allocator, v: std.json.Value) Error!Layer {
         _ = std.math.mul(u64, row, l.rows()) catch return error.BadManifest;
     }
     return l;
+}
+
+/// A recurrent layer: a non-empty list of parts, each a whole tensor (no block dimension) with a dtype.
+fn parseRecurrent(arena: Allocator, o: std.json.ObjectMap) Error!Layer {
+    const index = try int(o, "index");
+    const list = o.get("parts") orelse return error.BadManifest;
+    if (index > std.math.maxInt(u32) or list != .array or list.array.items.len == 0) return error.BadManifest;
+    const parts = try arena.alloc(Part, list.array.items.len);
+    for (list.array.items, parts) |item, *p| {
+        const po = asObject(item) orelse return error.BadManifest;
+        const shape_v = po.get("shape") orelse return error.BadManifest;
+        const dims_v = po.get("dims") orelse return error.BadManifest;
+        const n_dims = if (shape_v == .array) shape_v.array.items.len else 0;
+        if (n_dims == 0 or dims_v != .array or dims_v.array.items.len != n_dims) return error.BadManifest;
+        const shape = try arena.alloc(u64, n_dims);
+        const dims = try arena.alloc(PartDim, n_dims);
+        for (shape_v.array.items, dims_v.array.items, shape, dims) |sv, dv, *x, *d| {
+            if (sv != .integer or sv.integer <= 0 or dv != .string) return error.BadManifest;
+            x.* = @intCast(sv.integer);
+            d.* = std.meta.stringToEnum(PartDim, dv.string) orelse return error.BadManifest;
+        }
+        const dtype = std.meta.stringToEnum(Dtype, try str(po, "dtype")) orelse return error.BadManifest;
+        p.* = .{ .name = try str(po, "name"), .shape = shape, .dims = dims, .dtype = dtype };
+        var n: u64 = p.dtype.size(); // a peer names these sizes: refuse one whose bytes a u64 cannot hold
+        for (shape) |x| n = std.math.mul(u64, n, x) catch return error.BadManifest;
+    }
+    return .{ .index = @intCast(index), .kind = .recurrent, .shape = &.{}, .dims = &.{}, .dtype = .float32, .parts = parts };
 }
 
 fn asObject(v: std.json.Value) ?std.json.ObjectMap {
@@ -259,4 +371,135 @@ test "manifests that break the schema are refused" {
     _ = try parse(a, zero_last); // the two huge dims would wrap before the zero reached them in this order
     const zero_first = "{\"protocol\": 1, \"handoff\": \"00000000000000000000000000000000\", \"model\": \"m\", \"prompt_tokens\": 1, \"first_token\": 0, \"token_sha256\": \"" ++ zeros64 ++ "\", \"block_size\": 16, \"tp_rank\": 0, \"tp_size\": 1, \"layers\": [{\"index\": 0, \"kind\": \"attention\", \"shape\": [4, 0, 1099511627776, 1099511627776], \"dims\": [\"block\", \"token\", \"head\", \"kv\"], \"dtype\": \"bfloat16\", \"heads\": 1, \"total_heads\": 1, \"head_size\": 1}], \"frames\": 1}";
     _ = try parse(a, zero_first); // the same dims with the zero first: accepted before this change too
+}
+
+test "a protocol 2 manifest with a recurrent layer writes, parses back, and a protocol 1 reader refuses it" {
+    const gpa = std.testing.allocator;
+    const parts = [_]Part{
+        .{ .name = "recurrence", .shape = &.{ 4, 8, 8 }, .dims = &.{ .head, .value, .key }, .dtype = .float32 },
+        .{ .name = "conv", .shape = &.{ 3, 40 }, .dims = &.{ .tap, .channel }, .dtype = .bfloat16 },
+    };
+    const layers = [_]Layer{
+        .{ .index = 0, .kind = .recurrent, .shape = &.{}, .dims = &.{}, .dtype = .float32, .parts = &parts },
+        .{ .index = 3, .kind = .attention, .shape = &.{ 2, 4, 1, 16 }, .dims = &.{ .block, .head, .token, .head_dim }, .dtype = .bfloat16, .heads = 4, .total_heads = 4, .head_size = 16 },
+    };
+    const m: Manifest = .{ .protocol = wire.recurrent_version, .handoff = @splat(0x2b), .model = "q", .prompt_tokens = 2, .first_token = 0, .token_sha256 = wire.tokenSha256(&.{ 5, 6 }), .block_size = 1, .tp_rank = 0, .tp_size = 1, .layers = &layers, .frames = 3 };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try write(m, &out.writer);
+    const text = out.written();
+    try std.testing.expect(std.mem.startsWith(u8, text, "{\"protocol\": 2, "));
+    try std.testing.expect(std.mem.indexOf(u8, text, "{\"index\": 0, \"kind\": \"recurrent\", \"parts\": [{\"name\": \"recurrence\", \"shape\": [4, 8, 8], \"dims\": [\"head\", \"value\", \"key\"], \"dtype\": \"float32\"}, ") != null);
+    try std.testing.expect(std.mem.endsWith(u8, text, "], \"frames\": 3}"));
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    try std.testing.expectError(error.BadManifest, parse(arena.allocator(), text)); // a protocol 1 reader
+    const back = try parseUpTo(arena.allocator(), text, wire.recurrent_version);
+    try std.testing.expectEqual(@as(u16, 2), back.protocol);
+    try std.testing.expectEqual(@as(u64, 2), back.layers[0].rows());
+    try std.testing.expectEqual(@as(?u64, 4 * 8 * 8 * 4), back.layers[0].frameBytes(0, 1));
+    try std.testing.expectEqual(@as(?u64, 3 * 40 * 2), back.layers[0].frameBytes(1, 1));
+    try std.testing.expectEqual(@as(?u64, null), back.layers[0].frameBytes(2, 1));
+    try std.testing.expectEqual(@as(?u64, null), back.layers[0].frameBytes(0, 2));
+    try std.testing.expectEqualStrings("conv", back.layers[0].parts[1].name);
+    try std.testing.expectEqual(@as(?u64, 2 * 4 * 16 * 2), back.layers[1].frameBytes(0, 2));
+    try std.testing.expectEqualStrings("", back.layout);
+}
+
+test "a recurrent layer is refused under protocol 1, without parts, or with a block dimension" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = "\"handoff\": \"00000000000000000000000000000000\", \"model\": \"m\", \"prompt_tokens\": 1, \"first_token\": 0, \"token_sha256\": \"" ++ zeros64 ++ "\", \"block_size\": 1, \"tp_rank\": 0, \"tp_size\": 1, \"layers\": [";
+    const part = "{\"name\": \"s\", \"shape\": [2], \"dims\": [\"value\"], \"dtype\": \"float32\"}";
+    const good = "{\"index\": 0, \"kind\": \"recurrent\", \"parts\": [" ++ part ++ "]}";
+    _ = try parseUpTo(a, "{\"protocol\": 2, " ++ head ++ good ++ "], \"frames\": 1}", 2);
+    try std.testing.expectError(error.BadManifest, parseUpTo(a, "{\"protocol\": 1, " ++ head ++ good ++ "], \"frames\": 1}", 2));
+    try std.testing.expectError(error.BadManifest, parseUpTo(a, "{\"protocol\": 2, " ++ head ++ "{\"index\": 0, \"kind\": \"recurrent\", \"parts\": []}], \"frames\": 1}", 2));
+    const blocked = "{\"index\": 0, \"kind\": \"recurrent\", \"parts\": [{\"name\": \"s\", \"shape\": [2], \"dims\": [\"block\"], \"dtype\": \"float32\"}]}";
+    try std.testing.expectError(error.BadManifest, parseUpTo(a, "{\"protocol\": 2, " ++ head ++ blocked ++ "], \"frames\": 1}", 2));
+    try std.testing.expectError(error.BadManifest, parseUpTo(a, "{\"protocol\": 3, " ++ head ++ good ++ "], \"frames\": 1}", 2));
+}
+
+test "a recurrent part whose byte size overflows is refused, not computed" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text = "{\"protocol\": 2, \"handoff\": \"00000000000000000000000000000000\", \"model\": \"m\", \"prompt_tokens\": 1, \"first_token\": 0, \"token_sha256\": \"" ++ zeros64 ++ "\", \"block_size\": 1, \"tp_rank\": 0, \"tp_size\": 1, \"layers\": [{\"index\": 0, \"kind\": \"recurrent\", \"parts\": [{\"name\": \"r\", \"shape\": [9223372036854775807, 2], \"dims\": [\"head\", \"value\"], \"dtype\": \"float32\"}]}], \"frames\": 1}";
+    try std.testing.expectError(error.BadManifest, parseUpTo(arena.allocator(), text, 2));
+}
+
+test "a page layer keeps protocol 1's dimension names and float dtypes: a part's are refused there" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = "\"handoff\": \"00000000000000000000000000000000\", \"model\": \"m\", \"prompt_tokens\": 1, \"first_token\": 0, \"token_sha256\": \"" ++ zeros64 ++ "\", \"block_size\": 1, \"tp_rank\": 0, \"tp_size\": 1, \"layers\": [";
+    inline for (.{ "value", "key", "tap", "channel" }) |name| {
+        const layer = "{\"index\": 0, \"kind\": \"attention\", \"shape\": [1, 4], \"dims\": [\"block\", \"" ++ name ++ "\"], \"dtype\": \"bfloat16\", \"heads\": 1, \"total_heads\": 1, \"head_size\": 4}";
+        try std.testing.expectError(error.BadManifest, parse(a, "{\"protocol\": 1, " ++ head ++ layer ++ "], \"frames\": 1}"));
+        try std.testing.expectError(error.BadManifest, parseUpTo(a, "{\"protocol\": 2, " ++ head ++ layer ++ "], \"frames\": 1}", 2));
+    }
+    const bytes_page = "{\"index\": 0, \"kind\": \"attention\", \"shape\": [1, 4], \"dims\": [\"block\", \"head_dim\"], \"dtype\": \"uint8\", \"heads\": 1, \"total_heads\": 1, \"head_size\": 4}";
+    try std.testing.expectError(error.BadManifest, parse(a, "{\"protocol\": 1, " ++ head ++ bytes_page ++ "], \"frames\": 1}"));
+    try std.testing.expectError(error.BadManifest, parseUpTo(a, "{\"protocol\": 2, " ++ head ++ bytes_page ++ "], \"frames\": 1}", 2));
+    const part_block = "{\"index\": 0, \"kind\": \"recurrent\", \"parts\": [{\"name\": \"s\", \"shape\": [2], \"dims\": [\"token\"], \"dtype\": \"float32\"}]}";
+    try std.testing.expectError(error.BadManifest, parseUpTo(a, "{\"protocol\": 2, " ++ head ++ part_block ++ "], \"frames\": 1}", 2));
+}
+
+test "protocol 2: raw uint8 parts and an engine layout tag write and parse back; protocol 1 refuses the tag" {
+    const gpa = std.testing.allocator;
+    const parts = [_]Part{
+        .{ .name = "ixk@0", .shape = &.{ 5, 68 }, .dims = &.{ .tap, .channel }, .dtype = .uint8 },
+        .{ .name = "carry", .shape = &.{ 4, 512 }, .dims = &.{ .tap, .channel }, .dtype = .float32 },
+    };
+    const layers = [_]Layer{.{ .index = 2, .kind = .recurrent, .shape = &.{}, .dims = &.{}, .dtype = .float32, .parts = &parts }};
+    const m: Manifest = .{ .protocol = wire.recurrent_version, .handoff = @splat(1), .model = "d", .prompt_tokens = 9, .first_token = 0, .token_sha256 = wire.tokenSha256(&.{9}), .block_size = 1, .tp_rank = 0, .tp_size = 1, .layers = &layers, .frames = 2, .layout = "dsv41-metal-slot/1" };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try write(m, &out.writer);
+    const text = out.written();
+    try std.testing.expect(std.mem.endsWith(u8, text, "\"dtype\": \"float32\"}]}], \"frames\": 2, \"layout\": \"dsv41-metal-slot/1\"}"));
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const back = try parseUpTo(a, text, wire.recurrent_version);
+    try std.testing.expectEqualStrings("dsv41-metal-slot/1", back.layout);
+    try std.testing.expectEqual(Dtype.uint8, back.layers[0].parts[0].dtype);
+    try std.testing.expectEqual(@as(?u64, 5 * 68), back.layers[0].frameBytes(0, 1));
+    var bad = m;
+    bad.protocol = wire.version;
+    bad.layers = &.{};
+    var out1: std.Io.Writer.Allocating = .init(gpa);
+    defer out1.deinit();
+    try std.testing.expectError(error.BadManifest, write(bad, &out1.writer));
+    const head = "\"handoff\": \"00000000000000000000000000000000\", \"model\": \"m\", \"prompt_tokens\": 1, \"first_token\": 0, \"token_sha256\": \"" ++ zeros64 ++ "\", \"block_size\": 1, \"tp_rank\": 0, \"tp_size\": 1, \"layers\": [], \"frames\": 0";
+    try std.testing.expectError(error.BadManifest, parseUpTo(a, "{\"protocol\": 1, " ++ head ++ ", \"layout\": \"x\"}", 2));
+    try std.testing.expectError(error.BadManifest, parseUpTo(a, "{\"protocol\": 2, " ++ head ++ ", \"layout\": \"\"}", 2));
+    try std.testing.expectError(error.BadManifest, parseUpTo(a, "{\"protocol\": 2, " ++ head ++ ", \"layout\": 1}", 2));
+}
+
+test "a protocol 1 manifest refuses protocol 2's layout tag and recurrent layers, writing nothing; its page layers write" {
+    const gpa = std.testing.allocator;
+    const parts = [_]Part{.{ .name = "s", .shape = &.{2}, .dims = &.{.value}, .dtype = .float32 }};
+    const page: Layer = .{ .index = 1, .kind = .mla, .shape = &.{ 1, 16, 576 }, .dims = &.{ .block, .token, .latent }, .dtype = .bfloat16, .latent_size = 512, .rope_size = 64 };
+    const layers = [_]Layer{ page, .{ .index = 2, .kind = .recurrent, .shape = &.{}, .dims = &.{}, .dtype = .float32, .parts = &parts } };
+    const base: Manifest = .{ .handoff = @splat(4), .model = "m", .prompt_tokens = 1, .first_token = 0, .token_sha256 = wire.tokenSha256(&.{1}), .block_size = 16, .tp_rank = 0, .tp_size = 1, .layers = layers[0..1], .frames = 1 };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var tagged = base;
+    tagged.layout = "dsv41-metal-slot/1";
+    try std.testing.expectError(error.BadManifest, write(tagged, &out.writer));
+    var recurrent = base;
+    recurrent.layers = &layers;
+    try std.testing.expectError(error.BadManifest, write(recurrent, &out.writer));
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+    try write(base, &out.writer);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const back = try parse(arena.allocator(), out.written());
+    try std.testing.expectEqual(@as(u16, 1), back.protocol);
+    try std.testing.expectEqual(Kind.mla, back.layers[0].kind);
+    recurrent.protocol = wire.recurrent_version;
+    var out2: std.Io.Writer.Allocating = .init(gpa);
+    defer out2.deinit();
+    try write(recurrent, &out2.writer);
 }

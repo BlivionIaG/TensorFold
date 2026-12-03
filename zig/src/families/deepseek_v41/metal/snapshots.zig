@@ -79,6 +79,13 @@ pub fn clearedBytes(c: *const Config, slot: *const kv.Slot, high: u64) u64 {
     return n;
 }
 
+/// A landed state starts `ids` on `slot`: a shorter prefix of them, its bytes this slot's image of its length.
+pub fn landedStart(c: *const Config, slot: *const kv.Slot, e: *const Entry, ids: []const u32) error{LandedMismatch}!*const Entry {
+    if (e.ids.len == 0 or e.ids.len >= ids.len or !std.mem.eql(u32, e.ids, ids[0..e.ids.len])) return error.LandedMismatch;
+    if (e.logits != null or e.bytes.len != clearedBytes(c, slot, e.ids.len)) return error.LandedMismatch;
+    return e;
+}
+
 pub const Store = struct {
     a: std.mem.Allocator,
     /// bytes the entries may hold (0: no prompt cache)

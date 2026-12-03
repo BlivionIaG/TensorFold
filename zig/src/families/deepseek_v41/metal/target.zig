@@ -269,7 +269,7 @@ pub const Target = struct {
     }
 
     /// A prompt's start on a free slot: a kept state that starts it (restored), else the slot cleared; ids recorded.
-    pub fn startPrompt(t: *Target, slot: u32, ids_in: []const u32) !struct { s: *Slot, hit: ?*snapshots.Entry } {
+    pub fn startPrompt(t: *Target, slot: u32, ids_in: []const u32) !struct { s: *Slot, hit: ?*const snapshots.Entry } {
         if (slot >= t.slots.len) return error.NoSlot;
         try t.drainBehind();
         const s = &t.slots[slot];
@@ -297,8 +297,10 @@ pub const Target = struct {
         s.hit_on = false;
         t.pr.forget(&s.tail);
         t.stats.prompts += 1;
-        // a kept state that starts this prompt (not one that ends inside an image's span), else a cleared slot
-        var hit = if (t.cache.on()) t.cache.best(ids) else null;
+        // a landed or kept state that starts this prompt (not one ending inside an image's span), else a cleared slot
+        const landed = s.landed;
+        s.landed = null;
+        var hit: ?*const snapshots.Entry = if (landed) |e| try snapshots.landedStart(c, &s.kv, e, ids) else if (t.cache.on()) t.cache.best(ids) else null;
         if (hit) |e| for (images) |im| if (e.ids.len > im.at and e.ids.len < im.at + im.tokens) {
             hit = null;
         };
@@ -319,6 +321,14 @@ pub const Target = struct {
         try s.hist.appendSlice(t.a, ids);
         s.high = @max(at, ids.len);
         return .{ .s = s, .hit = hit };
+    }
+
+    /// The slot's next prompt resumes from `e` (a hand-off's image of its slot kind), restored as a kept state is.
+    pub fn land(t: *Target, slot: u32, e: *const snapshots.Entry) !void {
+        if (slot >= t.slots.len) return error.NoSlot;
+        if (t.slots[slot].live or t.slots[slot].filling) return error.SlotLive;
+        if (e.taps.len != t.slots[slot].ring.len) return error.LandedMismatch;
+        t.slots[slot].landed = e;
     }
 
     /// The prompt's rows to `end`, short of its end, with the decoder's cone there: its taps and that state kept.
