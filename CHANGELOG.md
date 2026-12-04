@@ -5,6 +5,47 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 ## Unreleased
 
 - Metal and CUDA steering: opt-in GLP additive steering for Inkling 2 Mini on Metal at `ffn_out_pre_residual` (`--glp FILE`, `--glp-alpha`, including `--glp-alpha 0` loaded-zero bypass) and standalone DeepSeek-V4.1 paired GLPv3 reader and CUDA contract support (#5330).
+- Qwen4 Ultra, part 23 of 36: vulkan: Qwen4 hyper-connection, PLE and GDN shaders (#6358).
+
+- Qwen4 Ultra, part 22 of 36: vulkan: TFQ v6 A8 and Qwen4 projection and MoE shaders (#6357).
+
+- Qwen4 Ultra, part 21 of 36: server: pinned Qwen4 Ultra tokenizer when the checkpoint has none (#6356).
+
+- Qwen4 Ultra, part 20 of 36: qwen4: serve TFP6 experts on Metal (#6355).
+
+- Qwen4 Ultra, part 19 of 36: qwen4: serve TFP6 experts on CUDA (#6354).
+
+- Qwen4 Ultra, part 18 of 36: qwen4: TFP6 checkpoint layout in the shared family code (#6353).
+
+- Qwen4 Ultra, part 17 of 36: cuda: register the TFQ v6 host code and its tests (#6352).
+
+- Qwen4 Ultra, part 16 of 36: cuda: TFQ v6 expert launches and the dense store (#6351).
+
+- Qwen4 Ultra, part 15 of 36: cuda: TFQ v6 MoE layers and scratch (#6350).
+
+- Qwen4 Ultra, part 14 of 36: cuda: TFQ v6 dense runtime and activation flags (#6349).
+
+- Qwen4 Ultra, part 13 of 36: metal: TFQ v6 batched A8 expert kernels (#6348).
+
+- Qwen4 Ultra, part 12 of 36: metal: TFQ v6 expert gate/up, down and bucketing kernels (#6347).
+
+- Qwen4 Ultra, part 11 of 36: metal: TFQ v6 A8 decode and prefill kernels (#6346).
+
+- Qwen4 Ultra, part 10 of 36: metal: TFQ v6 A16 input and decode kernels (#6345).
+
+- Qwen4 Ultra, part 9 of 36: metal: TFQ v6 kernel prelude and fused A8 input kernel (#6344).
+
+- Qwen4 Ultra, part 8 of 36: cuda: build the tfq6 kernel image (#6343).
+
+- Qwen4 Ultra, part 7 of 36: cuda: TFQ v6 routed and shared expert kernels (#6342).
+
+- Qwen4 Ultra, part 6 of 36: cuda: TFQ v6 dense projection kernels (#6341).
+
+- Qwen4 Ultra, part 5 of 36: cuda: TFQ v6 common device helpers (#6340).
+
+- Qwen4 Ultra, part 4 of 36: core: TFQ v6 MoE layout, exported to the family cores (#6339).
+
+- Qwen4 Ultra, part 3 of 36: core: TFQ v6 format reader and its host checks (#6382).
 
 - cuda w4a8: smaller tiles of the int8 prompt GEMM where the 128x128 grid leaves SMs idle (TF_QWEN_INT8_TILES, default off) (#6098). Thanks to @jojomondag.
 
@@ -30,9 +71,13 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 - Request limits in `/v1/models` (`capabilities.limits`), the startup banner, and `serve --check-request FILE`, a dry run that answers with the server's exact refusal.
 
+- Metal serves Qwen4-35B-A3B with TFQ5 packed experts and FP8 n-gram tables (#6287).
+
 - Inkling 2 Small EXL3 on Metal: native serving with the lane engine, prompt-cache snapshots and multi-stream batching, with refusals before load. Thanks @trozzelle.
 
 - Safetensors shards with malformed headers or tensor entries now return InvalidCheckpoint instead of crashing in the mlx and Vulkan loaders (#6101).
+
+- CUDA serves Qwen4-35B-A3B with TFQ5 packed experts and FP8 n-gram tables (#6286).
 
 - **Qwen4-MoE (day 0):** checkpoints with transformers' official `qwen4_moe` model type are served as Flash Next, which they are under a new name (#6263).
 

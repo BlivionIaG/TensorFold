@@ -43,7 +43,7 @@ test "contract image: every registered DeepSeek image selects distinct matching 
     try std.testing.expectEqual(@as(usize, 34), names.count());
 }
 
-test "contract image: all 32 Qwen4 launches select their own embedded images" {
+test "contract image: all Qwen4 launches select their own embedded images" {
     const registry = @import("core").contract.registry;
     var names: std.StringHashMapUnmanaged(void) = .empty;
     defer names.deinit(std.testing.allocator);
@@ -54,7 +54,8 @@ test "contract image: all 32 Qwen4 launches select their own embedded images" {
         try names.put(std.testing.allocator, r.launch.image, {});
         count += 1;
     }
-    try std.testing.expectEqual(@as(usize, 32), count);
+    // 32 existing launches and the two routed kernels with four controls each.
+    try std.testing.expectEqual(@as(usize, 42), count);
     try std.testing.expectEqual(@as(usize, 4), names.count());
 }
 
