@@ -198,7 +198,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {
         error.Inkling2LoopOneRankOnly => "Inkling 2 Mini runs at one CUDA rank with one segment; TP and multi-segment modes are refused",
         error.Inkling2LoopTextOnly => "Inkling 2 Mini is text-only on CUDA: images and --vision are refused",
-        error.UnsupportedQuant => "Inkling 2 Mini EXL3 checkpoints are served on Metal only; CUDA runs ModelOpt NVFP4/MXFP8 and TFQ3/TFQ5 checkpoints",
+        error.UnsupportedQuant => "Inkling 2 Mini EXL3 checkpoints are served on Metal only; CUDA runs ModelOpt NVFP4/MXFP8, TFQ3/TFQ5, and HI2 checkpoints",
         error.UnsupportedInkling2Taps => "the DSpark checkpoint needs Mini's four visit taps in checkpoint order",
         error.Inkling2CapturedKernels => "Inkling 2 Mini runs the engine's own kernels: unset TENSORFOLD_CUDA_KERNELS",
         error.Inkling2TooManyStreams => "Inkling 2 Mini on CUDA holds at most 16 streams: lower --parallel",

@@ -6,7 +6,7 @@ const plan_ = @import("plan.zig");
 pub fn validateLoad(c: *const config.Config, rank: usize, images: bool) !void {
     if (rank != 1) return error.Inkling2LoopOneRankOnly;
     if (images) return error.Inkling2LoopTextOnly;
-    if (c.quant != .modelopt_nvfp4) return error.UnsupportedQuant;
+    if (c.quant != .modelopt_nvfp4 and c.quant != .hi2) return error.UnsupportedQuant;
     const lp = c.text.loop orelse return error.Inkling2LoopRequired;
     if (lp.gate_rank != 64) return error.UnsupportedLoopGateRank;
 }
@@ -186,4 +186,28 @@ test "Mini loop load refuses EXL3 Mini v1 and v2 checkpoints with UnsupportedQua
         try t.expectEqual(config.Quant.exl3_mini_v1, c.quant);
         try t.expectError(error.UnsupportedQuant, validateLoad(&c, 1, false));
     }
+}
+
+test "Mini loop load admits HI2 v4.1 checkpoints" {
+    const t = std.testing;
+    const from =
+        \\  "quantization_config": {
+        \\    "quant_method": "modelopt",
+        \\    "quant_algo": "NVFP4"
+        \\  }
+    ;
+    const to =
+        \\  "quantization_config": {
+        \\    "quant_method": "hi2",
+        \\    "rotation": "1d_fwht_128",
+        \\    "moe_layout": "stacked",
+        \\    "format_version": "4.1"
+        \\  }
+    ;
+    const edited = try std.mem.replaceOwned(u8, t.allocator, @import("config_test.zig").mini, from, to);
+    defer t.allocator.free(edited);
+    var why: config.Why = .{};
+    const c = try config.parse(t.allocator, edited, &why);
+    try t.expectEqual(config.Quant.hi2, c.quant);
+    try validateLoad(&c, 1, false);
 }
