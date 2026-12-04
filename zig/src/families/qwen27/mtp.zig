@@ -46,7 +46,7 @@ pub fn pick(values: []const u16) !Pick {
     return .{ .token = token, .chance = @floatCast(1 / sum) };
 }
 
-/// The head's stages with steering off: its rows arrive steered, so its own block must not apply one again.
+/// The head's stages: its own final norm and logits rows over `config.layers`, and no target steering plan.
 pub fn headStages(
     m: *Model,
     rows: u32,

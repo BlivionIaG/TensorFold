@@ -8,6 +8,9 @@ const log = @import("log.zig");
 const cfg = @import("checkpoint_config");
 const cli = @import("cli.zig");
 
+/// Whether this build can apply a control vector.
+pub const steers = cli.steers();
+
 /// The flags the control vector adds to the server's own; a build that cannot apply one does not list them.
 pub const flags = [_]cli.Flag{
     .{ .name = "--glp", .path = true, .native = true, .advertised = cli.steers() },
@@ -109,7 +112,7 @@ fn because(a: std.mem.Allocator, why: *const glp.Why) error{OutOfMemory}![]const
 /// Why a Qwen3.8-27B serve cannot take the vector: it takes a residual vector above strength 0, on the Metal engine.
 fn residualRefusal(a: std.mem.Allocator, backend: []const u8, v: Vec, vector: glp.Vector, model: Model) error{OutOfMemory}!?[]const u8 {
     var why: glp.Why = .{};
-    glp.checkModel(vector, model.hidden orelse vector.width, model.repo, &why) catch return try because(a, &why);
+    glp.checkModel(vector, model.hidden orelse vector.width, glp.residual_site, model.repo, &why) catch return try because(a, &why);
     if (model.repo.len > 0 and vector.base_model.len > 0 and std.ascii.eqlIgnoreCase(glp.repoId(vector.base_model), glp.repoId(model.repo))) {
         glp.checkPairedRevision(vector, model.revision, &why) catch return try because(a, &why);
     }
@@ -219,7 +222,7 @@ pub fn report(a: std.mem.Allocator, v: Vec) void {
     const vector = v.vector orelse return;
     const sha = std.fmt.bytesToHex(vector.sha256, .lower);
     const file_sha = std.fmt.bytesToHex(vector.file_sha256, .lower);
-    const digest = fmt(a, "{s} ({s})", .{ sha[0..12], if (vector.digest_claimed) "verified" else "the file claims none" });
+    const digest = fmt(a, "{s} ({s})", .{ sha[0..12], if (vector.claims_digest) "verified" else "the file claims none" });
     if (vector.isPaired()) {
         const alpha = alphaOf(v);
         const verdict = if (alpha == 0) "glp loaded but inactive: alpha 0 bypasses every edit and replies are unsteered" else "glp on: replies are steered";
@@ -236,7 +239,8 @@ pub fn report(a: std.mem.Allocator, v: Vec) void {
             digest,
         });
     } else {
-        log.line("glp on: replies are steered by the control vector in \"{f}\" (file sha256: {s}; alpha: {d:.2}; layers: {d} ({s}); base: {s}; tensor digest: {s})", .{
+        log.line("{s} the control vector in \"{f}\" (file sha256: {s}; alpha: {d:.2}; layers: {d} ({s}); base: {s}; tensor digest: {s})", .{
+            if (alphaOf(v) == 0) "glp loaded but inactive: alpha 0 bypasses every edit and replies are unsteered; it is" else "glp on: replies are steered by",
             std.zig.fmtString(v.path orelse ""),
             file_sha[0..],
             alphaOf(v),
@@ -246,8 +250,13 @@ pub fn report(a: std.mem.Allocator, v: Vec) void {
             digest,
         });
     }
-    const applied = if (vector.isPaired()) vector.hook_point else "the residual stream";
+    const applied = appliedSite(vector.hook_point);
     if (vector.transferred) log.line("warning: this vector was derived at {f}, not at {f}: it is applied at {s}", .{ std.zig.fmtString(vector.derived_at), std.zig.fmtString(vector.hook_point), applied });
+}
+
+/// The site the lane applies the vector at, as the operator reads it: the file's hook, or the residual stream's name.
+fn appliedSite(hook: []const u8) []const u8 {
+    return if (std.mem.eql(u8, hook, "residual_stream") or std.mem.eql(u8, hook, glp.residual_site)) "the residual stream" else hook;
 }
 
 /// The checkpoint the vector was derived from, with its revision when it names one; the file's own words, escaped.

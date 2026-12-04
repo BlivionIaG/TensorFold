@@ -16,6 +16,12 @@ pub const Sets = struct {
     ernie5_5_head: *@import("contract_ernie5_5_head.zig").Set,
     ernie5_5_index: *@import("contract_ernie5_5_index.zig").Set,
     ernie5_5_mhc: *@import("contract_ernie5_5_mhc.zig").Set,
+    ernie5_5_hca: *@import("contract_ernie5_5_hca.zig").Set,
+    ernie5_5_hca_attn: *@import("contract_ernie5_5_hca_attn.zig").Set,
+    ernie5_5_vha: *@import("contract_ernie5_5_vha.zig").Set,
+    ernie5_5_inv_rope: *@import("contract_ernie5_5_inv_rope.zig").Set,
+    ernie5_5_out_gate: *@import("contract_ernie5_5_out_gate.zig").Set,
+    ernie5_5_moe: *@import("contract_ernie5_5_moe.zig").Set,
     pocket: *@import("contract_pocket.zig").Set,
     minimax: *@import("contract_minimax.zig").Set,
     inkling2: *@import("contract_inkling2.zig").Set,
@@ -37,13 +43,15 @@ pub const Sets = struct {
     idol_decoder: *@import("contract_idol_decoder.zig").Set,
     glm_moe: *@import("contract_glm_moe_direct.zig").Set,
     zonos3: *@import("contract_zonos3.zig").Set,
-    glp: *@import("contract_glp.zig").Set,
     hy4_ihc_hc: *@import("contract_hy4_hc.zig").Set,
     topk_rows: *@import("contract_topk_rows.zig").Set,
     sparse_index: *@import("contract_sparse_index.zig").Set,
     sparse_attn: *@import("contract_sparse_attn.zig").Set,
     hy4_route_rows: *@import("contract_hy4_route_rows.zig").Set,
     hy4_engram_fp8: *@import("contract_hy4_engram_fp8.zig").Set,
+    hy4_mla_paged: *@import("contract_hy4_mla_paged.zig").Set,
+    hy4_index_paged: *@import("contract_hy4_index_paged.zig").Set,
+    glp: *@import("contract_glp.zig").Set,
 
     /// Each set's kernels appended to `list`, in this order.
     pub fn init(gpu: check.Gpu, s: cuda.Stream, a: std.mem.Allocator, list: *std.ArrayList(g.Kernel), affine4: *cuda.qlinear.Affine4Kernels, cap: u32) !Sets {
@@ -57,6 +65,18 @@ pub const Sets = struct {
         errdefer ernie5_5_index.deinit();
         const ernie5_5_mhc = try @import("contract_ernie5_5_mhc.zig").Set.init(gpu, s, a, list);
         errdefer ernie5_5_mhc.deinit();
+        const ernie5_5_hca = try @import("contract_ernie5_5_hca.zig").Set.init(gpu, s, a, list);
+        errdefer ernie5_5_hca.deinit();
+        const ernie5_5_hca_attn = try @import("contract_ernie5_5_hca_attn.zig").Set.init(gpu, s, a, list);
+        errdefer ernie5_5_hca_attn.deinit();
+        const ernie5_5_vha = try @import("contract_ernie5_5_vha.zig").Set.init(gpu, s, a, list);
+        errdefer ernie5_5_vha.deinit();
+        const ernie5_5_inv_rope = try @import("contract_ernie5_5_inv_rope.zig").Set.init(gpu, s, a, list);
+        errdefer ernie5_5_inv_rope.deinit();
+        const ernie5_5_out_gate = try @import("contract_ernie5_5_out_gate.zig").Set.init(gpu, s, a, list);
+        errdefer ernie5_5_out_gate.deinit();
+        const ernie5_5_moe = try @import("contract_ernie5_5_moe.zig").Set.init(gpu, s, a, list);
+        errdefer ernie5_5_moe.deinit();
         const pocket = try @import("contract_pocket.zig").Set.init(gpu, s, a, list);
         errdefer pocket.deinit();
         const minimax = try @import("contract_minimax.zig").Set.init(gpu, s, a, list);
@@ -132,7 +152,14 @@ pub const Sets = struct {
             a,
             list,
         );
+        errdefer sparse_attn.deinit();
+        errdefer hy4_route_rows.deinit();
+        const hy4_mla_paged = try @import("contract_hy4_mla_paged.zig").Set.init(gpu, s, a, list);
+        errdefer hy4_mla_paged.deinit();
+        const hy4_index_paged = try @import("contract_hy4_index_paged.zig").Set.init(gpu, s, a, list);
+        errdefer hy4_index_paged.deinit();
         const glp = try @import("contract_glp.zig").Set.init(gpu, s, a, list);
+        errdefer glp.deinit();
         return .{
             .gpa = gpu.gpa,
             .bf16_experts = bf16_experts,
@@ -140,6 +167,12 @@ pub const Sets = struct {
             .ernie5_5_head = ernie5_5_head,
             .ernie5_5_index = ernie5_5_index,
             .ernie5_5_mhc = ernie5_5_mhc,
+            .ernie5_5_hca = ernie5_5_hca,
+            .ernie5_5_hca_attn = ernie5_5_hca_attn,
+            .ernie5_5_vha = ernie5_5_vha,
+            .ernie5_5_inv_rope = ernie5_5_inv_rope,
+            .ernie5_5_out_gate = ernie5_5_out_gate,
+            .ernie5_5_moe = ernie5_5_moe,
             .pocket = pocket,
             .minimax = minimax,
             .inkling2 = inkling2,
@@ -156,7 +189,6 @@ pub const Sets = struct {
             .prompt = prompt,
             .joint_schema = joint_schema,
             .idol = idol,
-            .glp = glp,
             .muse = muse,
             .a = a,
             .idol_decoder = idol_decoder,
@@ -168,17 +200,22 @@ pub const Sets = struct {
             .sparse_attn = sparse_attn,
             .hy4_route_rows = hy4_route_rows,
             .hy4_engram_fp8 = hy4_engram_fp8,
+            .hy4_mla_paged = hy4_mla_paged,
+            .hy4_index_paged = hy4_index_paged,
+            .glp = glp,
         };
     }
 
     pub fn deinit(sets: Sets) void {
-        sets.glp.deinit();
+        sets.hy4_mla_paged.deinit();
+        sets.hy4_index_paged.deinit();
         sets.hy4_route_rows.deinit();
         sets.sparse_attn.deinit();
         sets.sparse_index.deinit();
         sets.topk_rows.deinit();
         sets.hy4_engram_fp8.deinit();
         sets.hy4_ihc_hc.deinit();
+        sets.glp.deinit();
         sets.zonos3.deinit();
         sets.glm_moe.deinit();
         sets.idol_decoder.deinit();
@@ -205,6 +242,12 @@ pub const Sets = struct {
         sets.pocket.deinit();
         sets.ernie5_5_head.deinit();
         sets.ernie5_5_index.deinit();
+        sets.ernie5_5_hca_attn.deinit();
+        sets.ernie5_5_vha.deinit();
+        sets.ernie5_5_inv_rope.deinit();
+        sets.ernie5_5_out_gate.deinit();
+        sets.ernie5_5_moe.deinit();
+        sets.ernie5_5_hca.deinit();
         sets.ernie5_5_mhc.deinit();
         sets.bf16_experts.deinit();
         sets.mxfp4_experts.deinit();

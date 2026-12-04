@@ -6,19 +6,19 @@ const Allocator = std.mem.Allocator;
 
 /// Check whether a control vector matches the Qwen3.8-27B model's geometry, repo, and snapshot revision.
 pub fn checkFit(vector: api.glp.Vector, hidden: usize, dir: []const u8, a: Allocator, reason: *api.glp.Why) !void {
-    const source = try api.glp.checkpoint.source(a, dir);
-    const repo = if (source) |s| s.repo else "";
-    try api.glp.checkModel(vector, hidden, repo, reason);
-    if (source) |s| if (vector.base_model.len > 0 and std.ascii.eqlIgnoreCase(api.glp.repoId(vector.base_model), api.glp.repoId(s.repo))) {
-        try api.glp.checkPairedRevision(vector, s.revision, reason);
-    };
+    const src = cachedSource(a, dir);
+    try api.glp.checkModel(vector, hidden, api.glp.residual_site, src.repo, reason);
+    if (src.repo.len > 0 and vector.base_model.len > 0 and std.ascii.eqlIgnoreCase(api.glp.repoId(vector.base_model), api.glp.repoId(src.repo))) {
+        try api.glp.checkPairedRevision(vector, src.revision, reason);
+    }
 }
 
 /// Check the vector against the model that loaded, then put its directions on the device.
 pub fn apply(gpa: Allocator, model: *q.model.Model, dir: []const u8, g: api.glp.Glp, a: Allocator, why: *[]const u8) !void {
-    if (shiftRefusal(model.config.shift_norms)) |r| {
-        why.* = r;
-        return error.GlpRefused;
+    // The steered norm has neither the looped model's mHC blocks nor its shifted gains.
+    if (model.config.looped or model.config.shift_norms) {
+        why.* = try std.fmt.allocPrint(a, "the control vector cannot steer {s}: SenseNova models take no control vector", .{dir});
+        return error.SteeringUnsupported;
     }
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -51,7 +51,7 @@ pub fn report(g: api.glp.Glp) void {
         if (i == 0) first = l.id;
         last = l.id;
     }
-    var base: [192]u8 = undefined;
+    var base: [320]u8 = undefined;
     std.log.info("Qwen3.8-27B: control vector in force, replies are steered: alpha {d:.3}, {d} layers ({d}-{d}), base {s}, file sha256 {s}", .{
         g.alpha,
         v.layers.len,
@@ -63,6 +63,30 @@ pub fn report(g: api.glp.Glp) void {
     if (v.transferred) std.log.warn("Qwen3.8-27B: the control vector was derived at {f}, not at {f}: it is applied at the residual stream", .{ std.zig.fmtString(v.derived_at), std.zig.fmtString(v.hook_point) });
 }
 
+fn baseOf(v: api.glp.Vector, buf: []u8) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    if (v.base_model.len == 0) {
+        w.writeAll("an unnamed checkpoint") catch {};
+    } else {
+        w.print("{f}", .{std.zig.fmtString(v.base_model)}) catch {};
+        if (v.base_revision.len > 0) w.print(" @ {f}", .{std.zig.fmtString(v.base_revision)}) catch {};
+    }
+    return buf[0..w.end];
+}
+
+/// The repo id and revision a cached checkpoint came from; empty strings when not a cache snapshot.
+fn cachedSource(a: Allocator, dir: []const u8) struct { repo: []const u8, revision: []const u8 } {
+    const at = std.mem.lastIndexOf(u8, dir, "models--") orelse return .{ .repo = "", .revision = "" };
+    const rest = dir[at + "models--".len ..];
+    const sep = std.mem.indexOf(u8, rest, "/snapshots/") orelse return .{ .repo = "", .revision = "" };
+    const owner = rest[0..sep];
+    const dash = std.mem.indexOf(u8, owner, "--") orelse return .{ .repo = "", .revision = "" };
+    const tail = rest[sep + "/snapshots/".len ..];
+    const rev = tail[0 .. std.mem.indexOfScalar(u8, tail, '/') orelse tail.len];
+    const repo = std.fmt.allocPrint(a, "{s}/{s}", .{ owner[0..dash], owner[dash + 2 ..] }) catch "";
+    return .{ .repo = repo, .revision = if (repo.len > 0) rev else "" };
+}
+
 /// Why a vector's directions cannot be prepared, as the operator reads it.
 fn steerProblem(err: anyerror) []const u8 {
     return switch (err) {
@@ -71,45 +95,6 @@ fn steerProblem(err: anyerror) []const u8 {
         error.BadSteerShape => "it holds no direction",
         else => "its directions cannot be prepared",
     };
-}
-
-/// The checkpoint the vector came from, with its revision when it names one.
-fn baseOf(v: api.glp.Vector, buf: []u8) []const u8 {
-    var w: std.Io.Writer = .fixed(buf);
-    if (v.base_model.len == 0) {
-        w.writeAll("an unnamed checkpoint") catch {};
-    } else {
-        w.writeAll(v.base_model) catch {};
-        if (v.base_revision.len > 0) {
-            w.writeAll(" @ ") catch {};
-            w.writeAll(v.base_revision) catch {};
-        }
-    }
-    return buf[0..w.end];
-}
-
-/// The Metal engines other than the 27B-class one hold no steering hooks, so they refuse a control vector.
-pub fn refusal(o: api.Open, dense: bool) ?[]const u8 {
-    if (o.glp != null and !dense) return "--glp: only the Qwen3.8-27B-class engine applies a control vector: serve this checkpoint without --glp";
-    return null;
-}
-
-/// SenseNova's shifted norms (weight + 1) are not what the steered norm applies, so such a checkpoint refuses a vector.
-pub fn shiftRefusal(shift_norms: bool) ?[]const u8 {
-    if (shift_norms) return "--glp: SenseNova checkpoints shift their norms, which the steered norm does not: serve it without --glp";
-    return null;
-}
-
-test "--glp is refused where the Qwen3.8-27B-class engine does not open" {
-    const vector: api.glp.Vector = .{ .alpha = 1, .hook_point = "", .derived_at = "", .base_model = "", .base_revision = "", .method = "", .contrast = "", .width = 0, .layers = &.{}, .sha256 = @splat(0), .file_sha256 = @splat(0), .transferred = false };
-    const steered: api.Open = .{ .dir = "d", .model_type = "qwen3_5", .glp = .{ .vector = vector, .alpha = 1 } };
-    try std.testing.expect(refusal(steered, true) == null);
-    try std.testing.expectStringStartsWith(refusal(steered, false) orelse "", "--glp: only the Qwen3.8-27B-class engine");
-}
-
-test "--glp is refused by name on a checkpoint whose norms are shifted" {
-    try std.testing.expect(shiftRefusal(false) == null);
-    try std.testing.expectStringStartsWith(shiftRefusal(true) orelse "", "--glp: SenseNova checkpoints shift their norms");
 }
 
 test "checkFit rejects a mismatched snapshot revision on the same Qwen repo while keeping conversions" {
@@ -128,6 +113,7 @@ test "checkFit rejects a mismatched snapshot revision on the same Qwen repo whil
         .width = 8,
         .layers = &.{.{ .id = 1, .dir = &dir }},
         .sha256 = @splat(0),
+        .claims_digest = false,
         .file_sha256 = @splat(0),
         .transferred = false,
     };

@@ -33,20 +33,13 @@ pub const Layer = struct {
 
 /// What the file says about itself: the keys a consumer reads before it reads the directions.
 pub const Publication = struct {
-    /// What the file calls itself: general.name.
-    name: ?[]const u8 = null,
-    /// What the file says it is: general.description.
-    description: ?[]const u8 = null,
-    /// Who derived it: general.author.
-    author: ?[]const u8 = null,
-    /// The licence the file is under: general.license.
-    license: ?[]const u8 = null,
-    /// The model family a consumer matches against: controlvector.model_hint.
-    model_hint: ?[]const u8 = null,
-    /// What the strength does, as it was measured: glp.measured_effect.
-    measured_effect: ?[]const u8 = null,
-    /// The day the file was made: glp.created.
-    created: ?[]const u8 = null,
+    name: ?[]const u8 = null, // general.name
+    description: ?[]const u8 = null, // general.description
+    author: ?[]const u8 = null, // general.author
+    license: ?[]const u8 = null, // general.license
+    model_hint: ?[]const u8 = null, // controlvector.model_hint
+    measured_effect: ?[]const u8 = null, // glp.measured_effect
+    created: ?[]const u8 = null, // glp.created
 };
 
 /// A vector read whole and accepted.
@@ -68,7 +61,7 @@ pub const Vector = struct {
     /// glp.spec_version as the file declares it: 1 is a residual vector (Qwen), 3 the DeepSeek paired fold's.
     spec_version: u32 = 1,
     /// Whether the file claims a content digest, which the reader then checked against the vectors.
-    digest_claimed: bool = false,
+    claims_digest: bool = false,
     validation: ?[]const u8 = null, // glp.validation: the suites the shipped strength passed
 
     /// The direction for layer `id`, or null when the vector does not steer it; the layers ascend by id as read.
@@ -238,6 +231,7 @@ fn readResidual(a: std.mem.Allocator, bytes: []const u8, file: gguf.File, versio
     for (layers.items) |l| {
         for (l.dir) |v| if (!std.math.isFinite(v)) return refuse(why, "layer {d}'s direction holds a value that is not finite", .{l.id});
     }
+
     var sha: [32]u8 = undefined;
     const claimed_sha = try paired.text(file, "glp.content_sha256", why);
     if (claimed_sha) |claimed| {
@@ -262,7 +256,7 @@ fn readResidual(a: std.mem.Allocator, bytes: []const u8, file: gguf.File, versio
     return .{
         .file_sha256 = file_sha256,
         .spec_version = residual_version,
-        .digest_claimed = claimed_sha != null,
+        .claims_digest = claimed_sha != null,
         .alpha = if (file.find("glp.alpha_default")) |v| switch (v) {
             .f32v => |x| x,
             .f64v => |x| @floatCast(x),
@@ -291,11 +285,13 @@ fn readResidual(a: std.mem.Allocator, bytes: []const u8, file: gguf.File, versio
     };
 }
 
-/// Check the vector against the model it would steer: its width and the checkpoint it came from.
-pub fn checkModel(v: Vector, hidden: usize, base_model: []const u8, why: *Why) Error!void {
+/// Check the vector against the model it would steer: the site that model applies at, its width and its checkpoint.
+pub fn checkModel(v: Vector, hidden: usize, site: []const u8, base_model: []const u8, why: *Why) Error!void {
     if (v.spec_version != residual_version or std.mem.eql(u8, v.hook_point, paired_site)) {
         return refuse(why, "the vector is a GLP version {d} file for the hook {s}: this model takes residual vectors (version 1) only", .{ v.spec_version, v.hook_point });
     }
+    // A vector is calibrated for one site: applying it at another degrades without an error, so refuse it.
+    if (!std.mem.eql(u8, v.hook_point, site)) return refuse(why, "the vector applies at {s}; this model steers at {s}", .{ v.hook_point, site });
     if (v.width != hidden) return refuse(why, "the vector's directions are {d} wide; the model is {d}", .{ v.width, hidden });
     if (base_model.len > 0 and v.base_model.len > 0 and !sameModel(v.base_model, base_model)) {
         return refuse(why, "the vector is for {s}; the model is {s}", .{ v.base_model, base_model });
@@ -436,7 +432,7 @@ fn parseContainer(a: std.mem.Allocator, bytes: []const u8, why: *Why) Error!gguf
 /// What a producer writes: the vector's fields and one direction per layer.
 pub const WriteSpec = struct {
     alpha: f32 = 1.0,
-    /// glp.spec_version: 1 writes a residual vector, 3 the DeepSeek paired one, whose hook_point is paired_site.
+    /// glp.spec_version: 1 writes a residual vector or an FFN-write one, 3 the DeepSeek paired one.
     spec_version: u32 = 1,
     hook_point: []const u8 = residual_site,
     derived_at: ?[]const u8 = null,
@@ -567,11 +563,13 @@ pub fn write(a: std.mem.Allocator, spec: WriteSpec) Error![]u8 {
         error.OutOfMemory => error.OutOfMemory,
     };
 }
+
 /// One more metadata key, when the producer named one.
-fn appendText(written: *std.ArrayList(gguf.Entry), tmp: std.mem.Allocator, key: []const u8, value_opt: ?[]const u8) !void {
-    const value = value_opt orelse return;
+fn appendText(written: *std.ArrayList(gguf.Entry), tmp: std.mem.Allocator, key: []const u8, text: ?[]const u8) !void {
+    const value = text orelse return;
     try written.append(tmp, .{ .key = key, .value = .{ .string = value } });
 }
+
 /// Write a vector read earlier back out, so a file can be rewritten with the same fields.
 pub fn writeVector(a: std.mem.Allocator, v: Vector) Error![]u8 {
     return write(a, .{
@@ -595,4 +593,5 @@ test {
     _ = @import("glp_paired_test.zig");
     _ = @import("glp_paired_api_test.zig");
     _ = @import("glp_checkpoint.zig");
+    _ = @import("glp_container_test.zig");
 }

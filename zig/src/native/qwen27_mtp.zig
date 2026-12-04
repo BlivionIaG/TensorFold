@@ -420,7 +420,7 @@ pub const Mtp = struct {
     }
 };
 
-test "qwen27 startup: the MTP head's own block does not reapply the target's last-layer direction" {
+test "qwen27 MTP: its own block does not reapply the target's last-layer direction" {
     // A control vector that covers the target's last block (63 of 64), as the format allows.
     var dirs = [_]mtl.Buffer{.{ .id = @ptrFromInt(0x5150) }};
     var ids = [_]u32{63};

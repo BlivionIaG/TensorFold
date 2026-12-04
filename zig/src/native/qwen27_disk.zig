@@ -78,7 +78,7 @@ fn scatter(_: *anyopaque, saved: api.prompt_cache.Saved, ranges: []const rows.im
     }
 }
 
-/// What disk states are read under, and the probe's prompt rate: the checkpoint, drafter, sources, modes, bits, vector.
+/// The checkpoint, drafter, code, policies and loaded control vector that computed a disk state, plus the probe rate.
 pub fn identity(h: *Host, io: std.Io, a: Allocator, dir: []const u8, drafter: ?[]const u8, steering: ?*const api.glp.Glp) !struct { id: u64, rate: f64 } {
     var w = std.hash.Wyhash.init(0x7132);
     try @import("sys").file_identity.current(&w, a, io);
@@ -154,8 +154,9 @@ pub fn withPolicy(legacy: u64, h: anytype) u64 {
 
 /// A changed vector file or applied strength cannot reuse conversation states, even if the probe rounds alike.
 pub fn withSteering(base: u64, file_sha256: *const [32]u8, alpha: f32) u64 {
-    var words: [5]u64 = undefined;
-    for (words[0..4], 0..) |*word, i| word.* = std.mem.readInt(u64, file_sha256[i * 8 ..][0..8], .little);
-    words[4] = @as(u32, @bitCast(alpha));
-    return @import("persistence_policy.zig").extend(base, "qwen-metal-glp-add-v1", &words);
+    var hash = std.hash.Wyhash.init(base);
+    hash.update("qwen-metal-glp-add-v1");
+    hash.update(file_sha256);
+    hash.update(std.mem.asBytes(&alpha));
+    return hash.final();
 }

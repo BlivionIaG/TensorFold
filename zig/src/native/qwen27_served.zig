@@ -19,8 +19,8 @@ const reserve = @import("qwen27_reserve.zig");
 const StartupLine = startup.StartupLine;
 const disk = @import("qwen27_disk.zig");
 const images = @import("qwen27_images.zig");
-const Mtp = @import("qwen27_mtp.zig").Mtp;
 const steer_served = @import("qwen27_steer_served.zig");
+const Mtp = @import("qwen27_mtp.zig").Mtp;
 const Allocator = std.mem.Allocator;
 const helpers = @import("qwen27_served_helpers.zig");
 const mem_ctrl = @import("memory_controller.zig");
@@ -250,7 +250,7 @@ pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, o: Options, a: Allocato
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
     if (o.drafter) |d| _ = q.dflash.config.admit(gpa, io, dir, d) catch |err| {
-        why.* = try drafterRefusal(a, dir, d, err);
+        why.* = try @import("qwen27_mtp_flags.zig").drafterRefusal(a, dir, d, err);
         return err;
     };
     const model = q.model.Model.loadDeferredOpts(gpa, io, dir, reserve.loaded_rows, .{ .rope_yarn = o.rope_yarn }) catch |err| {
@@ -260,6 +260,7 @@ pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, o: Options, a: Allocato
         return err;
     };
     errdefer model.deinit();
+    if (o.glp) |g| try steer_served.apply(gpa, model, dir, g, a, why);
     if (@import("qwen27_mtp_flags.zig").deviceRefusal(o.mtp_drafts, model.device.tensorUnits(), try q.decode_round.pagesOn())) |r| {
         why.* = r.why;
         return r.err;
@@ -268,7 +269,6 @@ pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, o: Options, a: Allocato
         if (err == error.MissingMtpFile) why.* = try std.fmt.allocPrint(a, "--mtp-drafts: Qwen3.8-27B's MTP head is read from {s} beside the checkpoint, and {s} has none", .{ q.gpu_weights.mtp_file, dir });
         return err;
     };
-    if (o.glp) |g| try steer_served.apply(gpa, model, dir, g, a, why);
     var with = o; // the tower before the slots: their room and the cache's budget count it as taken
     with.mtp_dir = dir;
     with.dir = dir;
@@ -306,6 +306,7 @@ pub fn attach(parent: Allocator, io: std.Io, model: *q.model.Model, drafter: ?*q
     };
     const h = try parent.create(Host);
     errdefer parent.destroy(h);
+    h.* = .{ .gpa = undefined, .counted = undefined, .model = undefined, .owns_model = undefined, .runner = undefined, .back = undefined, .cfg = undefined, .clock = undefined, .core = undefined, .host = undefined, .warm = undefined }; // its defaults: create applies none
     h.counted = .{ .parent = parent };
     const profiling = platform.c.getenv("TF_Q27_PASS_PROFILE") != null;
     const gpa = if (profiling) h.counted.allocator() else parent;
@@ -341,6 +342,8 @@ pub fn attach(parent: Allocator, io: std.Io, model: *q.model.Model, drafter: ?*q
         why.* = try std.fmt.allocPrint(a, "--parallel {d} needs {d:.1} GiB for its streams and {d}-row prompt scratch at a {d}-token context; {d:.1} GiB remains beside the weights and {s} {d:.1} GiB margin{f}", .{ o.streams, cache_fit.gibs(try fit_prompt.cost(rows, @max(o.streams, 1))), rows, capacity, cache_fit.gibs(fit_prompt.left), if (margin(dev) >= 8 << 30) "an" else "a", cache_fit.gibs(margin(dev)), tail });
         return err;
     };
+    if (try fit_prompt.warning(rows, slots, window, platform.memory_policy.available(), platform.memory_policy.pressure())) |line|
+        std.log.warn("Qwen3.8-27B startup {f}", .{line});
     if (model.frame.capacity != rows) {
         const next = try q.gpu_frame.Frame.init(model.device, model.config, rows);
         model.frame.deinit();
@@ -455,9 +458,7 @@ pub fn attach(parent: Allocator, io: std.Io, model: *q.model.Model, drafter: ?*q
     try h.host.start();
     tf.startup_receipt.span(.model_ready).end();
     std.log.info("{f}", .{StartupLine{ .streams = slots, .context = capacity, .draft_slots = if (h.draft != null) h.back.draft_slots else if (h.sn_mtp != null) slots else 0, .drafter = if (h.draft) |d| d.model.graph.config.kind() else "DFlash2", .images = o.images != null }});
-    if (o.glp) |g| {
-        if (model.steer != null) steer_served.report(g);
-    }
+    if (o.glp) |g| if (model.steer != null) steer_served.report(g);
     return h;
 }
 
@@ -534,10 +535,11 @@ test {
     if (builtin.os.tag == .macos) {
         _ = @import("qwen27_served_startup_test.zig");
         _ = @import("qwen27_draft_block.zig");
+        _ = @import("qwen27_mtp.zig");
         _ = @import("qwen27_share_fit.zig");
+        _ = @import("qwen27_outgrown_test.zig");
         _ = @import("qwen27_served_test.zig");
         _ = @import("qwen27_startup_test.zig");
         _ = @import("qwen27_startup_line.zig");
-        _ = @import("qwen27_mtp.zig");
     }
 }

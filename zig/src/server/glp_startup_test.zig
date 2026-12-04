@@ -303,6 +303,57 @@ test "a vector derived at another site is not refused where the engine steers" {
     try std.testing.expect(std.mem.indexOf(u8, why.?, "Metal") != null);
 }
 
+test "the control vector's flags are the serve table's flag type" {
+    const cli = @import("cli.zig");
+    try std.testing.expect(@TypeOf(serve.flags[0]) == cli.Flag);
+    try std.testing.expect(serve.flags[0].path);
+}
+
+test "the report says verified only when the parsed digest was checked" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f = try Fixture.make(a, width, width, &.{ 1, 2 }, .{ .layers = &.{} }, null);
+    defer f.tmp.cleanup();
+    var sink: Sink = .{ .a = a };
+    log.Test.sink = .{ .ctx = @ptrCast(&sink), .call = capture };
+    defer log.Test.sink = null;
+    var unchecked = f.g.?;
+    unchecked.vector.?.claims_digest = false;
+    serve.report(a, unchecked);
+    try std.testing.expect(std.mem.indexOf(u8, sink.list.items, "the file claims none") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sink.list.items, "(verified)") == null);
+    sink.list.clearRetainingCapacity();
+    serve.report(a, f.g.?);
+    try std.testing.expect(std.mem.indexOf(u8, sink.list.items, "(verified)") != null);
+}
+
+fn dropDigestKey(bytes: []u8) void {
+    const at = std.mem.indexOf(u8, bytes, "glp.content_sha256").?;
+    bytes[at + "glp.content_sha256".len - 1] = '7';
+}
+
+test "a description that reads like a digest does not make the loaded file verified" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bytes = try vectorBytes(a, width, &.{ 1, 2 }, .{ .layers = &.{}, .publication = .{ .description = "the file carries glp.content_sha256 in its description" } });
+    dropDigestKey(bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "vector.gguf", .data = bytes });
+    const path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], "vector.gguf" });
+    var g: ?serve.Vec = serve.withPath(null, path);
+    try std.testing.expectEqual(@as(?[]const u8, null), try serve.read(a, &g));
+    try std.testing.expect(!g.?.vector.?.claims_digest);
+    var sink: Sink = .{ .a = a };
+    log.Test.sink = .{ .ctx = @ptrCast(&sink), .call = capture };
+    defer log.Test.sink = null;
+    serve.report(a, g.?);
+    try std.testing.expect(std.mem.indexOf(u8, sink.list.items, "the file claims none") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sink.list.items, "(verified)") == null);
+}
+
 test "the control vector's flags are listed only where this build can apply one" {
     // A build that honours the flag but refuses every valid use is not advertised (cli_capabilities.zig's listing).
     try std.testing.expectEqual(@as(usize, 2), serve.flags.len);
