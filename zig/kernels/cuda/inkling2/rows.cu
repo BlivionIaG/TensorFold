@@ -2,10 +2,6 @@
 #include <cuda_bf16.h>
 
 #include <cstdint>
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
-#include <cuda_fp16.h>
-#include <mma.h>
-#endif
 
 #include "exl3_candidate.cuh"
 
@@ -81,6 +77,11 @@ TF_INK2_ROWDOT_TILES(tf_ink2_rowdot_tiles_bf16, uint16_t, ink2r::tobf)
 
 #include "rowdot_stage.cuh"
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+#include <cuda_fp16.h>
+#include <mma.h>
+#endif
+
 // Fetch the next encoded K128 tile before computing the current tile; keep the baseline arithmetic.
 extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_tiles_bf16_staged(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
@@ -147,7 +148,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_tiles_bf16_stag
         if (row < rows && j < J) {
             const int b = h * 4;
             float s = smem.sc[b + 0][tid] + smem.sc[b + 1][tid] + smem.sc[b + 2][tid] + smem.sc[b + 3][tid];
-            out[static_cast<size_t>(row) * J + j] = act == 1 ? 1.0f / (1.0f + expf(-s)) : s;
+            out[static_cast<size_t>(row) * J + j] = ink2r::tobf(act == 1 ? 1.0f / (1.0f + expf(-s)) : s);
         }
     }
     return;

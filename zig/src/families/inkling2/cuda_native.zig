@@ -209,8 +209,8 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
 
 test "Mini native registration and refusal wording are explicit" {
     try std.testing.expectEqualStrings("inkling2_loop", model_type);
-    try std.testing.expectEqual(@as(usize, 3), formats.len);
-    try std.testing.expectEqualStrings("hi2", formats[2]);
+    try std.testing.expectEqual(@as(usize, 4), formats.len);
+    try std.testing.expectEqualStrings("hi2", formats[3]);
     try std.testing.expect(max_segments == 1 and prompt_rows == 2048 and window_rows == 16);
     try std.testing.expectEqual(16, engine.max_slots); // the stream cap explain() names
     for ([_]anyerror{ error.Inkling2LoopOneRankOnly, error.Inkling2LoopTextOnly, error.Inkling2CapturedKernels, error.Inkling2TooManyStreams }) |err| {
