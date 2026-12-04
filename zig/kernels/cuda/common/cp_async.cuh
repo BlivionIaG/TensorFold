@@ -39,7 +39,11 @@ __device__ __forceinline__ void cp8(void* dst, const void* src) {
 }
 
 __device__ __forceinline__ void cp8z(void* dst, const void* src, bool read) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(smem(dst)), "l"(src), "r"(read ? 8 : 0));
+#else
+    *reinterpret_cast<uint2*>(dst) = read ? *reinterpret_cast<const uint2*>(src) : make_uint2(0, 0);
+#endif
 }
 
 __device__ __forceinline__ void cp4(void* dst, const void* src) {
