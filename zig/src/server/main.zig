@@ -31,7 +31,7 @@ const usage_line = "usage: tensorfold serve [-h] [--config FILE.toml] [--host HO
     " [--max-connections N] [--max-connections-per-address N] [--trusted-proxy ADDRESS]" ++
     " [--context CONTEXT] [--profile stable] [--speed-up SETTINGS] [--prompt-cache-gib PROMPT_CACHE_GIB] [--prompt-cache-disk DIR]" ++
     " [--prompt-cache-over-cap] [--cache-salt-per-key] [--learn] [--learn-dir LEARN_DIR] [--learn-gib LEARN_GIB]" ++
-    " [--learn-conversations] [--learn-daily-gib LEARN_DAILY_GIB] [--recall] [--recall-dir RECALL_DIR]" ++
+    " [--learn-conversations] [--handover] [--learn-daily-gib LEARN_DAILY_GIB] [--recall] [--recall-dir RECALL_DIR]" ++
     " [--recall-gib RECALL_GIB] [--recall-read-only] [--max-tokens MAX_TOKENS]" ++
     " [--temperature TEMPERATURE] [--top-p TOP_P] [--top-k TOP_K] [--min-p MIN_P] [--prompt-seed]" ++
     " [--thinking | --no-thinking] [--reasoning-effort {low,medium,high,xhigh}]" ++
@@ -180,9 +180,10 @@ pub fn main(init: std.process.Init) !u8 {
         if (args.drafter) |name| if (!std.mem.eql(u8, name, "none")) return fail("--drafter: SenseNova Loop on CUDA supports plain decoding only");
         args.no_drafts = true;
     }
+    const explicit_none = if (args.drafter) |n| std.mem.eql(u8, n, "none") else false;
     const draft = try drafter.select(a, io, init.environ_map, dir, args.drafter, args.no_drafts, backend, &problem) orelse return fail(problem);
     args.drafter = draft.dir;
-    args.drafter_name = draft.name;
+    args.drafter_name = if (explicit_none) "none" else draft.name;
     if (draft.automatic) log.line("drafter {s}, found in the local cache (--drafter none serves without it)", .{draft.name.?});
     if (args.silence.refusal(model_type) orelse args.redraw.refusal(model_type)) |why| return fail(why);
     // a current device profile's certain facts refuse a model this machine cannot run at all; otherwise nothing changes
@@ -302,7 +303,7 @@ fn modelType(a: std.mem.Allocator, io: std.Io, dir: []const u8, problem: *[]cons
     const doc = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch return "unknown";
     if (doc != .object) return "unknown";
     const t = doc.object.get("model_type") orelse return "unknown";
-    return if (t == .string) t.string else "unknown";
+    return if (t == .string) @import("checkpoint_config").canonicalModelType(t.string) else "unknown";
 }
 
 /// The family's defaults, generation_config.json's sampling, then the serve flags (family_sampling.resolve).

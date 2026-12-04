@@ -322,6 +322,17 @@ test "vhaCheck refuses a width of 0 or past i32, columns past the grid of 256-th
     try std.testing.expectError(no, h.vhaCheck(std.math.maxInt(usize), 2));
 }
 
+test "vhaPartCheck takes 1 to 64 heads at vhaCheck's shapes, and refuses no heads, 65, and vhaCheck's refusals" {
+    const no = error.HcaShape;
+    try h.vhaPartCheck(4, 512, 1);
+    try h.vhaPartCheck(4, 256, 32);
+    try h.vhaPartCheck(65536, 512, 64);
+    try std.testing.expectError(no, h.vhaPartCheck(4, 512, 0));
+    try std.testing.expectError(no, h.vhaPartCheck(4, 512, 65));
+    try std.testing.expectError(no, h.vhaPartCheck(4, 0, 32));
+    try std.testing.expectError(no, h.vhaPartCheck(@as(usize, std.math.maxInt(i32)) / 2 + 1, 512, 32));
+}
+
 fn hcaFreq() [h.rope / 2]f32 {
     var freq: [h.rope / 2]f32 = undefined;
     for (&freq, 0..) |*f, l| f.* = @floatCast(std.math.pow(f64, 160000, -@as(f64, @floatFromInt(2 * l)) / h.rope));
@@ -371,6 +382,15 @@ test "invCheck refuses more rows than the grid's i32" {
     try h.invCheck(0);
     try h.invCheck(std.math.maxInt(i32));
     try std.testing.expectError(error.HcaShape, h.invCheck(@as(usize, std.math.maxInt(i32)) + 1));
+}
+
+test "invHeadsCheck takes 1 to 64 heads at invCheck's rows, and refuses no heads, 65, and invCheck's refusal" {
+    const no = error.HcaShape;
+    try h.invHeadsCheck(4, 1);
+    try h.invHeadsCheck(std.math.maxInt(i32), 64);
+    try std.testing.expectError(no, h.invHeadsCheck(4, 0));
+    try std.testing.expectError(no, h.invHeadsCheck(4, 65));
+    try std.testing.expectError(no, h.invHeadsCheck(@as(usize, std.math.maxInt(i32)) + 1, 32));
 }
 
 test "gateCheck refuses a count off a multiple of 8 and more 8-value threads than the grid's i32 of 256-thread blocks" {

@@ -2,6 +2,7 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const config = @import("config.zig");
+const plan = @import("plan.zig");
 const ops = @import("ops.zig");
 const attention = @import("kernels.zig");
 const modelopt = @import("modelopt.zig");
@@ -19,12 +20,17 @@ const max_slots = engine.max_slots;
 pub const Chain = struct { slot: usize, p0: usize, tokens: []const u32 };
 
 const max_tiles = 128;
+/// External target taps name visit slots; the last tap is the final norm rather than a visit.
+fn tapChannel(visit: plan.Visit) ?usize {
+    const channel = std.mem.indexOfScalar(u32, &engine.tap_layers, visit.cache_slot) orelse return null;
+    return if (channel < engine.tap_layers.len - 1) channel else null;
+}
 
 /// A stream's rows of the shared scratch.
-const Part = struct { slot: usize, p0: usize, row0: usize, n: usize };
+pub const Part = struct { slot: usize, p0: usize, row0: usize, n: usize };
 
 /// Streams in one attention call: rows <= split_rows, so each global layer takes its solo (split) kernel.
-const Group = struct {
+pub const Group = struct {
     first: usize,
     n: usize,
     row0: usize,
@@ -34,7 +40,7 @@ const Group = struct {
 };
 
 /// Streams in order, a new group where the rows would pass split_rows.
-fn groupsOf(parts: []const Part, out: []Group) []Group {
+pub fn groupsOf(parts: []const Part, out: []Group) []Group {
     var g: usize = 0;
     for (parts, 0..) |p, i| {
         const last = p.p0 + p.n - 1;
@@ -51,9 +57,44 @@ fn groupsOf(parts: []const Part, out: []Group) []Group {
 }
 
 /// Every chain's rows in one pass; logits of rows [head0, head0 + heads). Each stream's bits are its solo forward's.
+pub const Frame = struct { parts: [max_slots]Part, groups: [max_slots]Group, streams: usize, n_groups: usize, rows: usize };
+
+/// Validate and stage live host metadata before stream capture starts.
 pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Chain, head0: usize, heads: usize, record: bool) !void {
+    const f = try prepare(m, s, chains, head0, heads, record);
+    try launches(m, k, s, &f, head0, heads, record);
+}
+
+/// Native decode/verification entry; prompt forwards retain their direct entry point.
+pub fn captured(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Chain, head0: usize, heads: usize, record: bool) !void {
+    const f = try prepare(m, s, chains, head0, heads, record);
+    try runPrepared(m, k, s, &f, head0, heads, record);
+}
+
+pub fn runPrepared(m: *Model, k: *const Kernels, s: cuda.Stream, f: *const Frame, head0: usize, heads: usize, record: bool) !void {
+    const graphs = @import("loop_graphs.zig");
+    var body = Body{ .m = m, .k = k, .f = f, .head0 = head0, .heads = heads, .record = record };
+    const key = graphs.keyOf(f.parts[0..f.streams], head0, heads, record, m.s.taps != 0, m.taps != 0);
+    const fp = cuda.graph_cache.fingerprintOf(&.{ m.caches.ptr, m.s.ids, m.s.partial_a, m.s.taps, m.taps, @intFromPtr(k), @intFromPtr(m.w) });
+    const supported = k.tfq3 == null and k.tfq5 == null;
+    try m.graphs.run(m.gpa, m.d, s, if (supported) key else null, fp, .{ .ctx = &body, .run = Body.run });
+}
+
+const Body = struct {
+    m: *Model,
+    k: *const Kernels,
+    f: *const Frame,
+    head0: usize,
+    heads: usize,
+    record: bool,
+    fn run(ctx: *anyopaque, s: cuda.Stream) anyerror!void {
+        const b: *Body = @ptrCast(@alignCast(ctx));
+        try launches(b.m, b.k, s, b.f, b.head0, b.heads, b.record);
+    }
+};
+
+fn prepare(m: *Model, s: cuda.Stream, chains: []const Chain, head0: usize, heads: usize, record: bool) !Frame {
     const c = m.w.c.text;
-    const h: usize = c.hidden;
     if (chains.len == 0 or chains.len > max_slots) return error.BadLoopRows;
     for (chains) |ch| for (ch.tokens) |token| if (token >= c.vocab) return error.InvalidToken; // every stream, before any launch
     var parts: [max_slots]Part = undefined;
@@ -90,16 +131,29 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
             g.n_tiles[kind] = try attention.tiles(segs[g.first..][0..g.n], layer.q / layer.kv, tiles[at..][0..max_tiles]);
         }
     }
+    if (m.taps != 0) {
+        m.feature_count = chains.len;
+        for (parts[0..chains.len], 0..) |part, i| m.feature_parts[i] = .{ .slot = part.slot, .p0 = part.p0, .row0 = part.row0, .n = part.n };
+    }
     if (!record and heads > window_rows * chains.len) return error.BadLoopRows;
     if (head0 + heads > rows) return error.BadLoopRows;
-    const ps = parts[0..chains.len];
-    const keep = m.slot;
-    defer m.slot = keep;
     try m.upload(s, m.s.ids, std.mem.sliceAsBytes(ids[0..rows]));
     try m.upload(s, m.s.pos, std.mem.sliceAsBytes(pos[0..rows]));
     try m.upload(s, m.s.seg_of, std.mem.sliceAsBytes(seg_of[0..rows]));
     try m.upload(s, m.s.segs, std.mem.sliceAsBytes(segs[0..chains.len]));
     try m.upload(s, m.s.tiles, std.mem.sliceAsBytes(tiles[0 .. groups.len * 2 * max_tiles]));
+    return .{ .parts = parts, .groups = group_buf, .streams = chains.len, .n_groups = groups.len, .rows = rows };
+}
+
+/// Only device work over staged metadata; direct execution and graphs call this same function.
+pub fn launches(m: *Model, k: *const Kernels, s: cuda.Stream, f: *const Frame, head0: usize, heads: usize, record: bool) !void {
+    const c = m.w.c.text;
+    const h: usize = c.hidden;
+    const rows = f.rows;
+    const ps = f.parts[0..f.streams];
+    const groups = f.groups[0..f.n_groups];
+    const keep = m.slot;
+    defer m.slot = keep;
     for (ps) |p| {
         m.recorded[p.slot] = record;
         m.slot = p.slot;
@@ -119,6 +173,7 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
                 if (vi == tap) try @import("dspark_ops.zig").miniTap(dk, s, partial, m.s.taps, rows, channel, h);
             }
         }
+        if (m.taps != 0) if (tapChannel(visit)) |channel| try m.captureTap(s, partial, rows, 0, channel);
         const layer = m.w.p.at(visit.layer);
         const lw = &m.w.layers[visit.layer];
         if (visit.pass >= 2 and visit.layer == lp.core_start) {
@@ -136,18 +191,20 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
         const raw_stride = rows * h * 4;
         const norm_stride = rows * h * 2;
         if (messages) {
-            if (nq == 3) {
-                try loop_math.ar(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, 3, true, rows));
-            } else {
-                // A sliding layer stores one query; each gated role gets its own AR result from that query.
-                for (0..3) |role| try loop_math.ar(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw + role * raw_stride, 1, true, rows));
-            }
+            // one sliding query: the roles' AR results are one, computed once into the space the mixes refill
+            const once = nq == 1;
+            try loop_math.ar(&k.loop, s, m.arBlocks(blocks, partial, query, if (once) m.s.normalized else m.s.raw, nq, true, rows));
+            var gates: [3]loop_math.GateRole = undefined;
+            var mixes: [3]ops.MixArgs = undefined;
             for (0..3) |role| {
                 const ctl = lw.controllers[role];
-                try loop_math.gate(&k.loop, s, m.s.raw + role * raw_stride, m.s.messages + role * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.raw + role * raw_stride, rows, h, c.eps);
-                const norms = [3]u64{ lw.attn.norms[role], lw.attn.norms[role], lw.attn.norms[role] };
-                try ops.mix(&k.glue, s, m.mixArgs(&.{}, m.s.raw + role * raw_stride, 0, norms, m.s.normalized + role * norm_stride, 1, false, rows));
+                const state = m.s.raw + role * raw_stride;
+                const zeta = m.s.zeta + role * rows * loop_math.rank * 2; // a zeta a role: the downs run at once
+                gates[role] = .{ .state_f32 = if (once) m.s.normalized else state, .message_f32 = m.s.messages + role * raw_stride, .down_bf16 = ctl.down, .forget_bf16 = ctl.forget, .gain_bf16 = ctl.gain, .zeta_bf16 = zeta, .out_f32 = state };
+                mixes[role] = m.mixArgs(&.{}, state, 0, @splat(lw.attn.norms[role]), m.s.normalized + role * norm_stride, 1, false, rows);
             }
+            try loop_math.gateRoles(&k.loop, s, &gates, rows, loop_math.rank / 2, h, c.eps);
+            try ops.mixRoles(&k.glue, s, &mixes);
         } else {
             try ops.mix(&k.glue, s, m.mixArgs(blocks, partial, query, lw.attn.norms, m.s.normalized, nq, true, rows));
         }
@@ -271,12 +328,13 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
         }
     }
 
-    if (heads == 0 and m.s.taps == 0) return;
+    if (heads == 0 and m.s.taps == 0 and m.taps == 0) return;
     try ops.mix(&k.glue, s, m.mixArgs(m.s.blocks[0..n_blocks], partial, m.w.output_query, .{ m.w.norm, m.w.norm, m.w.norm }, m.s.hidden, 1, true, rows));
     if (m.s.taps != 0) {
         const dk = if (k.draft) |*dk| dk else return error.DSparkKernelsMissing;
         try @import("dspark_ops.zig").miniTap(dk, s, m.s.hidden, m.s.taps, rows, dspark.taps.len - 1, h);
     }
+    if (m.taps != 0) try m.captureTap(s, m.s.hidden, rows, 0, engine.tap_layers.len - 1);
     if (heads == 0) return;
     try ops.rowdot(&k.glue, s, m.s.hidden + head0 * h * 2, m.w.unembed, m.s.logits, heads, c.unpadded_vocab, h, false, false);
     try loop_math.roundBf16(&k.loop, s, m.s.logits, m.s.logits, heads * c.unpadded_vocab);
@@ -321,4 +379,22 @@ test "groupsOf: streams join while their rows fit split_rows, a wider stream alo
     try t.expectEqual(Group{ .first = 0, .n = 3, .row0 = 0, .rows = 64, .last_pos = 114, .n_tiles = g[0].n_tiles }, g[0]);
     try t.expectEqual(Group{ .first = 3, .n = 1, .row0 = 64, .rows = 1, .last_pos = 7, .n_tiles = g[1].n_tiles }, g[1]);
     try t.expectEqual(Group{ .first = 4, .n = 1, .row0 = 65, .rows = 65, .last_pos = 64, .n_tiles = g[2].n_tiles }, g[2]);
+}
+
+test "DFlash2 target taps follow visit slots through repeated core layers" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var why: config.Why = .{};
+    const c = try config.parse(arena.allocator(), @import("config_test.zig").mini, &why);
+    var precisions: [24]plan.Precision = @splat(.nvfp4);
+    const p = try plan.build(&c.text, &precisions);
+    for (p.visits[0..p.n_visits]) |visit| {
+        const expected: ?usize = switch (visit.cache_slot) {
+            5 => 0,
+            23 => 1,
+            41 => 2,
+            else => null,
+        };
+        try std.testing.expectEqual(expected, tapChannel(visit));
+    }
 }

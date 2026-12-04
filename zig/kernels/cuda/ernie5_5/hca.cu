@@ -111,12 +111,55 @@ __device__ __forceinline__ void vha(const __nv_bfloat16* __restrict__ o, const _
     }
 }
 
+// A part of n heads (o [tokens][n][d], U [n][16]): vha's z chain over them from 0, into zout (fp32 [cols][16]).
+__device__ __forceinline__ void vha_z_part(const __nv_bfloat16* __restrict__ o, const __nv_bfloat16* __restrict__ u,
+                                           float* __restrict__ zout, long long cols, int d, int n) {
+    __shared__ float su[VH * VR];
+    for (int k = threadIdx.x; k < n * VR; k += blockDim.x) su[k] = __bfloat162float(u[k]);
+    __syncthreads();
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= cols) return;
+    const long long base = i / d * n * d + i % d;
+    float z[VR];
+#pragma unroll
+    for (int r = 0; r < VR; ++r) z[r] = 0.0f;
+    for (int h = 0; h < n; ++h) {
+        const float a = __bfloat162float(o[base + static_cast<long long>(h) * d]);
+#pragma unroll
+        for (int r = 0; r < VR; ++r) z[r] = fmaf(su[h * VR + r], a, z[r]);
+    }
+#pragma unroll
+    for (int r = 0; r < VR; ++r) zout[i * VR + r] = z[r];
+}
+
+// The part's outputs from the whole z: V_h z then o_h, as vha's second loop, bf16 once.
+__device__ __forceinline__ void vha_out_part(const __nv_bfloat16* __restrict__ o, const __nv_bfloat16* __restrict__ v,
+                                             const float* __restrict__ zs, __nv_bfloat16* __restrict__ out,
+                                             long long cols, int d, int n) {
+    __shared__ float sv[VH * VR];
+    for (int k = threadIdx.x; k < n * VR; k += blockDim.x) sv[k] = __bfloat162float(v[k]);
+    __syncthreads();
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= cols) return;
+    const long long base = i / d * n * d + i % d;
+    float z[VR];
+#pragma unroll
+    for (int r = 0; r < VR; ++r) z[r] = zs[i * VR + r];
+    for (int h = 0; h < n; ++h) {
+        float y = 0.0f;
+#pragma unroll
+        for (int r = 0; r < VR; ++r) y = fmaf(sv[h * VR + r], z[r], y);
+        const long long at = base + static_cast<long long>(h) * d;
+        out[at] = __float2bfloat16_rn(__fadd_rn(y, __bfloat162float(o[at])));
+    }
+}
+
 enum TurnFault { back, forward, next_position };
 
-// Row blockIdx.x at pos[0] + row, thread t's dims 2t, 2t + 1 of its 64 heads: pair t - 224 turned back, bf16 once.
+// Row blockIdx.x at pos[0] + row, thread t's dims 2t, 2t + 1 of its n heads: pair t - 224 turned back, bf16 once.
 template <TurnFault F>
 __device__ __forceinline__ void turn_back(const __nv_bfloat16* __restrict__ x, const float* __restrict__ freq,
-                                          const int* __restrict__ pos, __nv_bfloat16* __restrict__ out) {
+                                          const int* __restrict__ pos, __nv_bfloat16* __restrict__ out, int n) {
     const long long row = blockIdx.x;
     const int t = threadIdx.x;
     const bool rope = 2 * t >= NOPE;
@@ -125,8 +168,8 @@ __device__ __forceinline__ void turn_back(const __nv_bfloat16* __restrict__ x, c
         const long long at = static_cast<long long>(pos[0]) + row + (F == next_position ? 1 : 0);
         turn(__fmul_rn(freq[t - NOPE / 2], static_cast<float>(at)), &sn, &cs);
     }
-    for (int h = 0; h < VH; ++h) {
-        const long long at = (row * VH + h) * H + 2 * t;
+    for (int h = 0; h < n; ++h) {
+        const long long at = (row * n + h) * H + 2 * t;
         const __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162*>(x + at);
         if (!rope) {
             *reinterpret_cast<__nv_bfloat162*>(out + at) = v;
@@ -214,21 +257,43 @@ extern "C" __global__ void __launch_bounds__(256)
 extern "C" __global__ void __launch_bounds__(256)
     tf_ernie55_inv_rope(const __nv_bfloat16* __restrict__ x, const float* __restrict__ freq,
                         const int* __restrict__ pos, __nv_bfloat16* __restrict__ out) {
-    ernie55h::turn_back<ernie55h::back>(x, freq, pos, out);
+    ernie55h::turn_back<ernie55h::back>(x, freq, pos, out, ernie55h::VH);
 }
 
 // The contract's planted control: the pairs turned forward, the q's rope again in place of its inverse.
 extern "C" __global__ void __launch_bounds__(256)
     tf_ctl_ernie55_inv_rope_forward(const __nv_bfloat16* __restrict__ x, const float* __restrict__ freq,
                                     const int* __restrict__ pos, __nv_bfloat16* __restrict__ out) {
-    ernie55h::turn_back<ernie55h::forward>(x, freq, pos, out);
+    ernie55h::turn_back<ernie55h::forward>(x, freq, pos, out, ernie55h::VH);
 }
 
 // The contract's planted control: each row turned back by the next position's angle.
 extern "C" __global__ void __launch_bounds__(256)
     tf_ctl_ernie55_inv_rope_next_position(const __nv_bfloat16* __restrict__ x, const float* __restrict__ freq,
                                           const int* __restrict__ pos, __nv_bfloat16* __restrict__ out) {
-    ernie55h::turn_back<ernie55h::next_position>(x, freq, pos, out);
+    ernie55h::turn_back<ernie55h::next_position>(x, freq, pos, out, ernie55h::VH);
+}
+
+// A rank's part of VHA's z (n of the 64 heads, U at its heads' rows), from 0: an all-reduce sums the ranks' parts.
+extern "C" __global__ void __launch_bounds__(256)
+    tf_ernie55_vha_z_part(const __nv_bfloat16* __restrict__ o, const __nv_bfloat16* __restrict__ u,
+                          float* __restrict__ zout, long long cols, int d, int n) {
+    ernie55h::vha_z_part(o, u, zout, cols, d, n);
+}
+
+// A rank's part of VHA's outputs from the whole z (fp32 [cols][16]), V at its heads' rows.
+extern "C" __global__ void __launch_bounds__(256)
+    tf_ernie55_vha_out_part(const __nv_bfloat16* __restrict__ o, const __nv_bfloat16* __restrict__ v,
+                            const float* __restrict__ zs, __nv_bfloat16* __restrict__ out, long long cols, int d,
+                            int n) {
+    ernie55h::vha_out_part(o, v, zs, out, cols, d, n);
+}
+
+// tf_ernie55_inv_rope for rows of n heads (bf16 [rows][n][512]), a rank's part.
+extern "C" __global__ void __launch_bounds__(256)
+    tf_ernie55_inv_rope_heads(const __nv_bfloat16* __restrict__ x, const float* __restrict__ freq,
+                              const int* __restrict__ pos, __nv_bfloat16* __restrict__ out, int n) {
+    ernie55h::turn_back<ernie55h::back>(x, freq, pos, out, n);
 }
 
 // n values of z and g (bf16, n % 8 == 0, 16-byte aligned): z times its sigmoid gate, into out, 8 a thread.

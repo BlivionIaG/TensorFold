@@ -73,6 +73,7 @@ pub const Trim = trim.Trim;
 test {
     std.testing.refAllDecls(@This());
     _ = @import("engine_test.zig");
+    _ = @import("round_receipt.zig");
     _ = @import("plain_streams_test.zig");
     _ = @import("deep_chain_test.zig");
     _ = @import("late_draft_test.zig");
@@ -93,6 +94,7 @@ test {
     _ = @import("drafted_copy_test.zig");
     _ = @import("root_copy_test.zig");
     _ = @import("drafted_grammar_test.zig");
+    _ = @import("drafted_mask_hook_test.zig");
     _ = @import("windows_grammar_test.zig");
     _ = @import("windows_chances_test.zig");
     _ = @import("grammar_time_test.zig");
@@ -107,10 +109,12 @@ test {
     _ = @import("fill_test.zig");
     _ = @import("fill_trim_test.zig");
     _ = @import("fair_turns_test.zig");
+    _ = @import("outgrown_test.zig");
     _ = @import("copied_rate_test.zig");
     _ = @import("granted_reservation_test.zig");
     _ = @import("rollback_test.zig");
     _ = @import("conformance_test.zig");
+    _ = @import("draft_replay_test.zig");
     _ = @import("invariance_fake.zig");
 }
 

@@ -64,7 +64,6 @@ pub const Loaded = struct {
 fn own(ptr: *anyopaque) *Owned {
     return @ptrCast(@alignCast(ptr));
 }
-
 fn release(p: *anyopaque) void {
     const o = own(p);
     o.stream.synchronize() catch {};
@@ -160,6 +159,13 @@ fn reserveDrafter(ptr: *anyopaque, streams: u32) anyerror!void {
 
 pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, ptr: *anyopaque, dir: []const u8, _: u8) !OpenedDrafter {
     const o = own(ptr);
+    if (o.model.dflash2_active) return error.DSparkAlreadyAttached;
+    if (@import("cuda_dflash2_config.zig").isDFlash2Dir(gpa, io, dir)) {
+        if (o.kernels.draft != null) return error.DSparkAlreadyAttached;
+        const d = try @import("cuda_dflash2.zig").open(gpa, io, &o.model, &o.kernels, o.stream, dir);
+        o.model.dflash2_active = true;
+        return .{ .drafter = d.drafter, .ctx = d.ctx, .close = d.close, .reserve = d.reserve };
+    }
     if (o.kernels.draft != null) return error.DSparkAlreadyAttached;
     o.kernels.draft = try dspark.Kernels.load(o.model.d);
     errdefer {
@@ -190,6 +196,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {
         error.Inkling2LoopOneRankOnly => "Inkling 2 Mini runs at one CUDA rank with one segment; TP and multi-segment modes are refused",
         error.Inkling2LoopTextOnly => "Inkling 2 Mini is text-only on CUDA: images and --vision are refused",
+        error.UnsupportedQuant => "Inkling 2 Mini EXL3 checkpoints are served on Metal only; CUDA runs ModelOpt NVFP4/MXFP8 and TFQ3/TFQ5 checkpoints",
         error.UnsupportedInkling2Taps => "the DSpark checkpoint needs Mini's four visit taps in checkpoint order",
         error.Inkling2CapturedKernels => "Inkling 2 Mini runs the engine's own kernels: unset TENSORFOLD_CUDA_KERNELS",
         error.Inkling2TooManyStreams => "Inkling 2 Mini on CUDA holds at most 16 streams: lower --parallel",
@@ -309,9 +316,10 @@ test "clearing target taps frees the tap buffer and restores plain state" {
     var why: config.Why = .{};
     var w: @import("loop_weights.zig").Weights = undefined;
     w.c = try config.parse(std.testing.allocator, @import("config_test.zig").mini, &why);
+    var d = @import("loop_graph_recording.zig").driver(); // a clear waits for the context before it frees
     var m: engine.Model = .{
         .gpa = std.testing.allocator,
-        .d = @ptrFromInt(0x1000),
+        .d = &d,
         .w = &w,
         .context = 64,
         .layout = undefined,
@@ -332,6 +340,17 @@ test "clearing target taps frees the tap buffer and restores plain state" {
     try std.testing.expect(m.s.taps != 0 and track.allocs == 2);
     m.clearTaps();
     try std.testing.expect(m.s.taps == 0 and track.frees == 2);
+    m.dflash2_active = true;
+    try m.prepareDFlashTaps();
+    try std.testing.expect(m.taps != 0 and m.s.taps == 0 and track.allocs == 3);
+    m.clearDFlashTaps();
+    try std.testing.expect(m.taps == 0 and !m.dflash2_active and track.frees == 3);
+    m.clearDFlashTaps();
+    try std.testing.expectEqual(@as(usize, 3), track.frees);
+    try m.prepareTaps();
+    try std.testing.expect(m.s.taps != 0 and m.taps == 0 and track.allocs == 4);
+    m.clearTaps();
+    try std.testing.expectEqual(@as(usize, 4), track.frees);
 }
 
 test "addSlots: an allocation that fails at any step leaves the live slots, their arena and site tables as they were" {
@@ -384,5 +403,30 @@ test "addSlots: an allocation that fails at any step leaves the live slots, thei
         try std.testing.expectEqual(keep, .{ m.caches.ptr, m.slots[0].sites.ptr });
         try std.testing.expectEqual(live, rec.live);
         budget += bytes;
+    }
+}
+
+test "Mini CUDA admission refuses EXL3 Mini v1 and v2 checkpoints while keeping ModelOpt NVFP4" {
+    const t = std.testing;
+    const mini_json = @import("config_test.zig").mini;
+    var why_ok: config.Why = .{};
+    const ok = try config.parse(t.allocator, mini_json, &why_ok);
+    try loop.validateLoad(&ok, 1, false);
+    try t.expect(explain(null, error.UnsupportedQuant) != null);
+    const from =
+        \\  "quantization_config": {
+        \\    "quant_method": "modelopt",
+        \\    "quant_algo": "NVFP4"
+        \\  }
+    ;
+    for ([_][]const u8{ "inkling2-mini-exl3-v1", "inkling2-mini-exl3-v2" }) |fmt| {
+        const to = try std.fmt.allocPrint(t.allocator, "  \"quantization_config\": {{\n    \"quant_method\": \"exl3\",\n    \"format\": \"{s}\"\n  }}", .{fmt});
+        defer t.allocator.free(to);
+        const edited = try std.mem.replaceOwned(u8, t.allocator, mini_json, from, to);
+        defer t.allocator.free(edited);
+        var why_exl3: config.Why = .{};
+        const exl3 = try config.parse(t.allocator, edited, &why_exl3);
+        try t.expectEqual(config.Quant.exl3_mini_v1, exl3.quant);
+        try t.expectError(error.UnsupportedQuant, loop.validateLoad(&exl3, 1, false));
     }
 }

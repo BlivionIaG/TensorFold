@@ -79,6 +79,12 @@ pub fn invCheck(rows: usize) error{HcaShape}!void {
     if (rows > std.math.maxInt(i32)) return error.HcaShape;
 }
 
+/// A rank's part of the inverse rope: invCheck's rows, of 1 to 64 heads each.
+pub fn invHeadsCheck(rows: usize, n: usize) error{HcaShape}!void {
+    if (n == 0 or n > vha_heads) return error.HcaShape;
+    try invCheck(rows);
+}
+
 /// The output gate's n values, 8 a thread in 256-thread blocks: a multiple of 8 whose grid fits i32.
 pub fn gateCheck(n: usize) error{HcaShape}!void {
     if (n % 8 != 0 or n / 8 > @as(u64, std.math.maxInt(i32)) * 256) return error.HcaShape;
@@ -162,6 +168,12 @@ pub fn vhaCheck(rows: usize, d: usize) error{HcaShape}!void {
     if (d == 0 or d > std.math.maxInt(i32)) return error.HcaShape;
     const cols = std.math.mul(u64, rows, d) catch return error.HcaShape;
     if (cols > @as(u64, std.math.maxInt(i32)) * 256) return error.HcaShape;
+}
+
+/// A rank's part of VHA: vhaCheck's rows and width, over 1 to 64 of the heads.
+pub fn vhaPartCheck(rows: usize, d: usize, n: usize) error{HcaShape}!void {
+    if (n == 0 or n > vha_heads) return error.HcaShape;
+    try vhaCheck(rows, d);
 }
 
 /// Float64 sums in order.
