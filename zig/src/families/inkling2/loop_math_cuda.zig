@@ -34,6 +34,12 @@ pub const Kernels = struct {
     qkv_prompt_fn: cuda.Function, // prompt QKV past a decode round's 128 rows
     qkv_rows_fns: [3]cuda.Function, // decode QKV for at most 1, 4 and 16 rows
     round_bf16_fn: cuda.Function,
+    gate_norm_sm72: ?cuda.Function = null,
+    gate_down_tc_sm72: ?cuda.Function = null,
+    gate_up_tc_sm72: ?cuda.Function = null,
+    gate_down_decode_sm72: ?cuda.Function = null,
+    gate_up_decode_sm72: ?cuda.Function = null,
+    use_sm72: bool = false,
 
     pub fn load(d: *const cuda.Driver) !Kernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -57,6 +63,11 @@ pub const Kernels = struct {
                 try mod.function("tf_ink2_loop_qkv_rows16"),
             },
             .round_bf16_fn = try mod.function("tf_ink2_loop_round_bf16"),
+            .gate_norm_sm72 = mod.function("tf_ink2_loop_gate_norm_sm72") catch null,
+            .gate_down_tc_sm72 = mod.function("tf_ink2_loop_gate_down_tc_sm72") catch null,
+            .gate_up_tc_sm72 = mod.function("tf_ink2_loop_gate_up_tc_sm72") catch null,
+            .gate_down_decode_sm72 = mod.function("tf_ink2_loop_gate_down_decode_sm72") catch null,
+            .gate_up_decode_sm72 = mod.function("tf_ink2_loop_gate_up_decode_sm72") catch null,
         };
     }
 
@@ -122,6 +133,61 @@ pub fn gate(
 ) !void {
     try gateDown(k, s, state_f32, message_f32, down_bf16, zeta_bf16, rows, rank / 2, c, eps);
     try gateUp(k, s, state_f32, message_f32, zeta_bf16, forget_bf16, gain_bf16, out_f32, rows, c);
+}
+
+/// sm_72 Tensor Core gate using `scratch` for the normalized `[rows, 2*c]` FP16 activation matrix.
+pub fn gateWithScratch(
+    k: *const Kernels,
+    s: cuda.Stream,
+    state_f32: u64,
+    message_f32: u64,
+    down_bf16: u64,
+    forget_bf16: u64,
+    gain_bf16: u64,
+    zeta_bf16: u64,
+    out_f32: u64,
+    scratch: u64,
+    rows: usize,
+    c: usize,
+    eps: f32,
+) !void {
+    if (k.use_sm72 and scratch != 0 and c % 8 == 0) {
+        if (k.gate_norm_sm72) |gn| {
+            var na: cuda.Args = .{};
+            for ([_]u64{ state_f32, message_f32, scratch }) |v| na.add(v);
+            for ([_]i32{ int(rows), int(c) }) |v| na.add(v);
+            na.add(eps);
+            try go(gn, s, .{ .x = @intCast(rows) }, 256, &na);
+
+            if (rows <= 8 and k.gate_down_decode_sm72 != null) {
+                var da: cuda.Args = .{};
+                for ([_]u64{ scratch, down_bf16, zeta_bf16 }) |v| da.add(v);
+                da.add(int(rows));
+                da.add(int(c));
+                try go(k.gate_down_decode_sm72.?, s, .{ .x = 8 }, 256, &da);
+
+                if (k.gate_up_decode_sm72) |gud| {
+                    var ua: cuda.Args = .{};
+                    for ([_]u64{ state_f32, message_f32, zeta_bf16, forget_bf16, gain_bf16, out_f32 }) |v| ua.add(v);
+                    ua.add(int(rows));
+                    ua.add(int(c));
+                    return go(gud, s, .{ .x = @intCast((c + 7) / 8) }, 256, &ua);
+                }
+                return gateUp(k, s, state_f32, message_f32, zeta_bf16, forget_bf16, gain_bf16, out_f32, rows, c);
+            } else {
+                var da: cuda.Args = .{};
+                for ([_]u64{ scratch, down_bf16, zeta_bf16 }) |v| da.add(v);
+                for ([_]i32{ int(rows), int(c) }) |v| da.add(v);
+                try go(k.gate_down_tc_sm72.?, s, .{ .x = @intCast((rows + 63) / 64) }, 128, &da);
+
+                var ua: cuda.Args = .{};
+                for ([_]u64{ state_f32, message_f32, zeta_bf16, forget_bf16, gain_bf16, out_f32 }) |v| ua.add(v);
+                for ([_]i32{ int(rows), int(c) }) |v| ua.add(v);
+                return go(k.gate_up_tc_sm72.?, s, .{ .x = @intCast((c + 63) / 64), .y = @intCast((rows + 63) / 64) }, 128, &ua);
+            }
+        }
+    }
+    return gate(k, s, state_f32, message_f32, down_bf16, forget_bf16, gain_bf16, zeta_bf16, out_f32, rows, c, eps);
 }
 
 /// The down half alone: `pairs` rank pairs from the first (all 32 in `gate`; fewer only for a contract control).

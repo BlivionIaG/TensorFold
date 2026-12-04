@@ -3,13 +3,20 @@
 const std = @import("std");
 const platform = @import("sys");
 const abi = @import("abi.zig");
+const kernels = @import("kernels.zig");
+
+const has_volta = blk: {
+    for (kernels.target_sms) |sm| if (sm < 80) break :blk true;
+    if (kernels.built_sm) |sm| if (sm < 80) break :blk true;
+    break :blk false;
+};
 
 pub const Error = error{ CopySourceLimit, StageBusy, StageUnprepared, UnownedCaptureSource, OutOfMemory, DriverUnavailable, DriverTooOld, WrongGpu, MissingSymbol, CudaFailed, CudaContextLost, GraphNotPermitted, OutOfDeviceMemory, NotReady, NotFound, Invalid };
 
-/// The oldest CUDA version (cuDriverGetVersion) the kernels load on: nvcc 13 builds them, which needs a 13.x driver.
-pub const min_version: c_int = 13000;
-/// The NVIDIA driver branch that first runs CUDA 13.0.
-pub const min_branch = "R580";
+/// The oldest CUDA version (cuDriverGetVersion) the kernels load on: nvcc 13 builds sm_80+, while Volta sm_72 runs on CUDA 12.6+.
+pub const min_version: c_int = if (has_volta) 12060 else 13000;
+/// The NVIDIA driver branch that first runs the required CUDA version.
+pub const min_branch = if (has_volta) "L4T/CUDA 12.6" else "R580";
 
 pub const Driver = struct {
     lib: platform.DynLib,

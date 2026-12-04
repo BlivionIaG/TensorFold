@@ -18,6 +18,7 @@ const segments_cli = @import("cuda_segments.zig");
 const train_check = @import("cuda_train_check.zig");
 const dory_cli = @import("cuda_dory.zig");
 const ricursive_cli = @import("cuda_ricursive.zig");
+const inkling2_cli = @import("cuda_inkling2.zig");
 const decode = nemotron.decode;
 
 const usage =
@@ -217,6 +218,10 @@ pub fn main(init: std.process.Init) !u8 {
             return 2;
         },
     };
+    if (std.mem.eql(u8, args[1], "run") and inkling2_cli.wants(gpa, init.io, opts.model)) {
+        const s: ?lanes.Sampling = if (opts.sampling.temperature > 0) opts.sampling else null;
+        return inkling2_cli.run(gpa, init.io, &ctx, opts.model, .{ .tokens = opts.tokens, .max_tokens = opts.max_tokens, .context = opts.context, .drafts = opts.drafts, .stop_eos = opts.stop_eos, .report = opts.report, .sampling = s });
+    }
     if (std.mem.eql(u8, args[1], "run") and dory_cli.wants(gpa, init.io, opts.model)) {
         const s: ?lanes.Sampling = if (opts.sampling.temperature > 0) opts.sampling else null;
         return dory_cli.run(gpa, init.io, &ctx, opts.model, .{ .tokens = opts.tokens, .max_tokens = opts.max_tokens, .loops = opts.loops, .context = opts.context, .drafts = opts.drafts, .graphs = opts.graphs, .stop_eos = opts.stop_eos, .sampling = s });

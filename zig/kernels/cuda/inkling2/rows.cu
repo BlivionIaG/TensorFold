@@ -2,6 +2,10 @@
 #include <cuda_bf16.h>
 
 #include <cstdint>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+#include <cuda_fp16.h>
+#include <mma.h>
+#endif
 
 #include "exl3_candidate.cuh"
 
@@ -82,6 +86,72 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_tiles_bf16_stag
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
     uint16_t* __restrict__ out, int rows, int J, int C, int act) {
     using namespace ink2r;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    using namespace nvcuda;
+    constexpr int LD = 72;
+    __shared__ union {
+        struct {
+            __align__(16) __half xs[32 * LD];
+            __align__(16) __half ws[16 * LD];
+        } tile;
+        __align__(16) float sc[8][256];
+    } smem;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int r0 = blockIdx.x * 32, j0 = blockIdx.y * 16;
+    const int row_half = warp >> 2;
+    const int k_slice = (warp & 3) * 16;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> fc;
+    wmma::fill_fragment(fc, 0.0f);
+
+    for (int c0 = 0; c0 < C; c0 += 64) {
+        for (int e = tid; e < 32 * 8; e += 256) {
+            const int r = e >> 3, c8 = (e & 7) << 3;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (r0 + r < rows && c0 + c8 < C) v = __ldg(reinterpret_cast<const uint4*>(x + static_cast<size_t>(r0 + r) * C + c0 + c8));
+            const uint32_t* u = reinterpret_cast<const uint32_t*>(&v);
+            __half2* dst = reinterpret_cast<__half2*>(&smem.tile.xs[r * LD + c8]);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                dst[k] = __floats2half2_rn(ink2r::bf(static_cast<uint16_t>(u[k] & 0xffffu)),
+                                           ink2r::bf(static_cast<uint16_t>(u[k] >> 16)));
+            }
+        }
+        if (tid < 16 * 8) {
+            const int r = tid >> 3, c8 = (tid & 7) << 3;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (j0 + r < J && c0 + c8 < C) v = __ldg(reinterpret_cast<const uint4*>(W + static_cast<size_t>(j0 + r) * C + c0 + c8));
+            const uint32_t* u = reinterpret_cast<const uint32_t*>(&v);
+            __half2* dst = reinterpret_cast<__half2*>(&smem.tile.ws[r * LD + c8]);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                dst[k] = __floats2half2_rn(ink2r::bf(static_cast<uint16_t>(u[k] & 0xffffu)),
+                                           ink2r::bf(static_cast<uint16_t>(u[k] >> 16)));
+            }
+        }
+        __syncthreads();
+
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+        wmma::load_matrix_sync(fa, &smem.tile.xs[(row_half * 16) * LD + k_slice], LD);
+        wmma::load_matrix_sync(fb, &smem.tile.ws[k_slice], LD);
+        wmma::mma_sync(fc, fa, fb, fc);
+        __syncthreads();
+    }
+    wmma::store_matrix_sync(smem.sc[warp], fc, 16, wmma::mem_row_major);
+    __syncthreads();
+    for (int h = 0; h < 2; ++h) {
+        const int lr = tid >> 4, lj = tid & 15;
+        const int row = r0 + h * 16 + lr, j = j0 + lj;
+        if (row < rows && j < J) {
+            const int b = h * 4;
+            float s = smem.sc[b + 0][tid] + smem.sc[b + 1][tid] + smem.sc[b + 2][tid] + smem.sc[b + 3][tid];
+            out[static_cast<size_t>(row) * J + j] = act == 1 ? 1.0f / (1.0f + expf(-s)) : s;
+        }
+    }
+    return;
+#else
     __shared__ float xs[kRows][kCols];
     __shared__ float ws[kOuts][kCols];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -137,6 +207,7 @@ _Pragma("unroll")
             out[static_cast<size_t>(row) * J + j0 + j] = ink2r::tobf(act == 1 ? 1.0f / (1.0f + expf(-s)) : s);
         }
     }
+#endif
 }
 
 // A warp a (row, 128-column block) of a prompt GEMM's fp32 sums: transform, svh, 2^-3 (tf_exl3_prompt_job's tail).

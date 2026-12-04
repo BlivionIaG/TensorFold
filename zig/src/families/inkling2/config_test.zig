@@ -239,3 +239,55 @@ test "inkling2-mini-exl3-v1 and inkling2-mini-exl3-v2 quantization_config parse 
     ;
     try refused(mini, from, bad, error.Quant, "inkling2-mini-exl3-v1 or inkling2-mini-exl3-v2");
 }
+
+test "HI2 v4.1 Inkling-2-Mini quantization_config parses and rejects mismatched rotation, layout, or version" {
+    const from =
+        \\  "quantization_config": {
+        \\    "quant_method": "modelopt",
+        \\    "quant_algo": "NVFP4"
+        \\  }
+    ;
+    const to_v41 =
+        \\  "quantization_config": {
+        \\    "quant_method": "hi2",
+        \\    "format_version": "4.1",
+        \\    "version": "4.1",
+        \\    "rotation": "1d_fwht_128",
+        \\    "moe_layout": "stacked",
+        \\    "codebook": "gauss_lm",
+        \\    "col_seed": 305419896,
+        \\    "col_off": 0
+        \\  }
+    ;
+    const edited = try std.mem.replaceOwned(u8, t.allocator, mini, from, to_v41);
+    defer t.allocator.free(edited);
+    var why: config.Why = .{};
+    const c = try config.parse(t.allocator, edited, &why);
+    try t.expectEqual(config.Quant.hi2, c.quant);
+    try t.expectEqual(@as(u32, 2304), c.text.hidden);
+    try t.expectEqual(@as(u32, 1152), c.text.expert_inter);
+    try t.expectEqual(@as(u32, 128), c.text.experts);
+    try t.expectEqual(@as(u32, 8), c.text.topk);
+    try t.expectEqual(@as(u32, 24), c.text.layers);
+    try t.expectEqual(@as(u32, 201024), c.text.vocab);
+    try t.expectEqual(@as(u32, 200058), c.text.unpadded_vocab);
+    try t.expect(c.mtp != null);
+    try t.expectEqual(@as(u32, 23), c.vision.layers);
+
+    // v4.0 via `version` alone is also accepted.
+    const to_v40 =
+        \\  "quantization_config": {
+        \\    "quant_method": "hi2",
+        \\    "version": "4.0",
+        \\    "rotation": "1d_fwht_128",
+        \\    "moe_layout": "stacked"
+        \\  }
+    ;
+    const edited_v40 = try std.mem.replaceOwned(u8, t.allocator, mini, from, to_v40);
+    defer t.allocator.free(edited_v40);
+    try t.expectEqual(config.Quant.hi2, (try config.parse(t.allocator, edited_v40, &why)).quant);
+
+    try refused(edited, "\"rotation\": \"1d_fwht_128\"", "\"rotation\": \"2d_fwht_128\"", error.Quant, "1d_fwht_128");
+    try refused(edited, "\"moe_layout\": \"stacked\"", "\"moe_layout\": \"unfused\"", error.Quant, "stacked");
+    try refused(edited, "\"format_version\": \"4.1\"", "\"format_version\": \"3.2\"", error.Quant, "4.0 or 4.1");
+}

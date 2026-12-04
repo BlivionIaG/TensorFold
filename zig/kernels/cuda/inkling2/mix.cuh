@@ -19,12 +19,22 @@ __device__ __forceinline__ void mixStage(const MixArgs& a, size_t row, int c0, u
     const int chunks = cols / 8;               // 16 bytes of bf16 a chunk
     for (int j = 0; j < a.n_blocks; ++j)
         for (int i = threadIdx.x; i < chunks; i += blockDim.x)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             __pipeline_memcpy_async(&sb[j][i * 8], a.blocks[j] + row * a.C + c0 + i * 8, 16);
+#else
+            *reinterpret_cast<uint4*>(&sb[j][i * 8]) =
+                *reinterpret_cast<const uint4*>(a.blocks[j] + row * a.C + c0 + i * 8);
+#endif
     const int pe = a.partial_bf16 ? 2 : 4;
     const unsigned char* p = static_cast<const unsigned char*>(a.partial) + (row * a.C + c0) * pe;
-    for (int i = threadIdx.x; i < cols * pe / 16; i += blockDim.x) __pipeline_memcpy_async(sp + i * 16, p + i * 16, 16);
+    for (int i = threadIdx.x; i < cols * pe / 16; i += blockDim.x)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        __pipeline_memcpy_async(sp + i * 16, p + i * 16, 16);
     __pipeline_commit();  // one memory round trip a slice instead of one a block
     __pipeline_wait_prior(0);
+#else
+        *reinterpret_cast<uint4*>(sp + i * 16) = *reinterpret_cast<const uint4*>(p + i * 16);
+#endif
     __syncthreads();
 }
 

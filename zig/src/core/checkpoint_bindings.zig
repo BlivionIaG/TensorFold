@@ -3,6 +3,10 @@ const std = @import("std");
 const st = @import("safetensors.zig");
 
 pub fn validate(a: std.mem.Allocator, io: std.Io, dir: []const u8, paths: []const [:0]u8, files: []const st.File, prefixes: []const []const u8) !void {
+    return validateExcluding(a, io, dir, paths, files, prefixes, &.{});
+}
+
+pub fn validateExcluding(a: std.mem.Allocator, io: std.Io, dir: []const u8, paths: []const [:0]u8, files: []const st.File, prefixes: []const []const u8, exclude: []const []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -15,6 +19,7 @@ pub fn validate(a: std.mem.Allocator, io: std.Io, dir: []const u8, paths: []cons
     for (paths, 0..) |p, i| try positions.put(scratch, p[dir.len + 1 ..], i);
     for (map.keys(), map.values()) |name, shard| {
         if (!selected(name, prefixes)) continue;
+        if (excluded(name, exclude)) continue;
         const i = positions.get(shard.string) orelse return error.IndexTensorShardMismatch;
         if (!files[i].names.contains(name)) return mismatch(name, shard.string);
     }
@@ -25,6 +30,11 @@ pub fn validate(a: std.mem.Allocator, io: std.Io, dir: []const u8, paths: []cons
             if (!std.mem.eql(u8, shard.string, name)) return mismatch(tensor, shard.string);
         }
     }
+}
+
+fn excluded(name: []const u8, exclude: []const []const u8) bool {
+    for (exclude) |prefix| if (std.mem.startsWith(u8, name, prefix)) return true;
+    return false;
 }
 
 fn selected(name: []const u8, prefixes: []const []const u8) bool {

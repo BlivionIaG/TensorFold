@@ -70,7 +70,7 @@ fn experts(c: *const Text, i: u32, prec: plan.Precision, sink: anytype) !void {
         const r = rows[n][0];
         const k = rows[n][1];
         switch (prec) {
-            .exl3, .tfq3, .tfq5 => {},
+            .exl3, .tfq3, .tfq5, .hi2 => {},
             .nvfp4 => {
                 try put(sink, "model.llm.layers.{d}.mlp.experts." ++ w ++ "_weight", L, .u8, &.{ e, r, k / 2 });
                 try put(sink, "model.llm.layers.{d}.mlp.experts." ++ w ++ "_weight_scale", L, .f8_e4m3, &.{ e, r, k / 16 });
@@ -195,18 +195,29 @@ pub fn all(c: *const config.Config, prec: []const plan.Precision, file: File, si
     }
 }
 
-/// Each layer's expert precision from its w13 tensor: packed U8 is NVFP4, FP8 is MXFP8, anything else is refused.
+fn entryPrecision(entries: st.Header, layer: usize) !?plan.Precision {
+    var buf: [128]u8 = undefined;
+    const name = try std.fmt.bufPrint(&buf, "model.llm.layers.{d}.mlp.experts.w13_weight", .{layer});
+    if (entries.get(name)) |hit| {
+        return switch (hit.dtype) {
+            .u8 => .nvfp4,
+            .f8_e4m3 => .mxfp8,
+            else => error.ExpertFormat,
+        };
+    }
+    const hi2_name = try std.fmt.bufPrint(&buf, "model.language_model.layers.{d}.mlp.experts.gate_up.hi2v4_codes", .{layer});
+    if (entries.get(hi2_name)) |hit| {
+        if (hit.dtype != .i32) return error.ExpertFormat;
+        return .hi2;
+    }
+    return null;
+}
+
+/// Each layer's expert precision from its safetensors header: NVFP4, MXFP8, or HF HI2 v4, else refused.
 pub fn precisions(entries: st.Header, layers: u32, out: []plan.Precision) !void {
     if (out.len < layers) return error.PrecisionCount;
     for (0..layers) |i| {
-        var buf: [96]u8 = undefined;
-        const name = try std.fmt.bufPrint(&buf, "model.llm.layers.{d}.mlp.experts.w13_weight", .{i});
-        const hit = entries.get(name) orelse return error.NoExperts;
-        out[i] = switch (hit.dtype) {
-            .u8 => .nvfp4,
-            .f8_e4m3 => .mxfp8,
-            else => return error.ExpertFormat,
-        };
+        out[i] = (try entryPrecision(entries, i)) orelse return error.NoExperts;
     }
 }
 
@@ -254,20 +265,14 @@ fn hasLayerTfp5(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, layer: usiz
         std.mem.readInt(u32, h[4..8], .little) == tfq3_format.tfq5.format_version;
 }
 
-/// Directory-aware expert precision detection: w13_weight (NVFP4/MXFP8), TFQ5 (`moe_L*.tffp5`), or TFQ3 TFPW.
+/// Directory-aware expert precision detection: w13_weight (NVFP4/MXFP8), HF HI2 v4, TFQ5 (`moe_L*.tffp5`), or TFQ3 TFPW.
 pub fn precisionsWithDir(gpa: std.mem.Allocator, io: std.Io, entries: st.Header, layers: u32, dir: []const u8, out: []plan.Precision) !void {
     if (out.len < layers) return error.PrecisionCount;
     var any_tfq3 = false;
     var any_tfq5 = false;
     for (0..layers) |i| {
-        var buf: [96]u8 = undefined;
-        const name = try std.fmt.bufPrint(&buf, "model.llm.layers.{d}.mlp.experts.w13_weight", .{i});
-        if (entries.get(name)) |hit| {
-            out[i] = switch (hit.dtype) {
-                .u8 => .nvfp4,
-                .f8_e4m3 => .mxfp8,
-                else => return error.ExpertFormat,
-            };
+        if (try entryPrecision(entries, i)) |p| {
+            out[i] = p;
         } else if (hasLayerTfp5(gpa, io, dir, i)) {
             out[i] = .tfq5;
             any_tfq5 = true;

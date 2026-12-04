@@ -11,6 +11,7 @@ pub const loop = @import("loop.zig");
 pub const kept_state = @import("kept_state.zig");
 pub const loop_model = @import("loop_model.zig");
 pub const loop_math_cuda = @import("loop_math_cuda.zig");
+pub const hi2 = @import("hi2.zig");
 pub const native = @import("cuda_native.zig");
 pub const dspark_ops = @import("dspark_ops.zig");
 pub const cuda_dflash2_config = @import("cuda_dflash2_config.zig");
@@ -29,6 +30,7 @@ test {
     _ = proj_group;
     _ = experts;
     _ = modelopt;
+    _ = hi2;
     _ = native;
     _ = loop;
     _ = kept_state;

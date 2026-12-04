@@ -11,6 +11,7 @@ const loop_math = @import("loop_math_cuda.zig");
 const round = @import("loop_round.zig");
 const dspark = @import("dspark.zig");
 const kept_state = @import("kept_state.zig");
+const hi2 = @import("hi2.zig");
 
 pub const prompt_rows: usize = 2048;
 pub const window_rows: usize = 16;
@@ -26,11 +27,22 @@ pub const Kernels = struct {
     draws: cuda.sample.Draws,
     tfq3: ?cuda.tfq3.Kernels = null,
     tfq5: ?cuda.tfq5.Kernels = null,
+    hi2: ?hi2.Kernels = null,
+    xavier_mode: hi2.Mode = .int8,
+    xavier_dense: bool = false,
+    xavier_profile: bool = false,
+    xavier_eager: bool = false,
     draft: ?dspark.Kernels = null,
-    pub fn load(ctx: *const cuda.Context) !Kernels {
-        return loadWith(ctx, false, false, 0, 0, 0);
+
+    pub fn useDenseHi2(k: *const Kernels) bool {
+        return k.xavier_dense and k.hi2 != null;
     }
-    pub fn loadWith(ctx: *const cuda.Context, has_tfq3: bool, has_tfq5: bool, hidden: usize, topk: usize, expert_inter: usize) !Kernels {
+
+    pub fn load(ctx: *const cuda.Context) !Kernels {
+        return loadWith(ctx, false, false, false, 0, 0, 0);
+    }
+
+    pub fn loadWith(ctx: *const cuda.Context, has_tfq3: bool, has_tfq5: bool, has_hi2: bool, hidden: usize, topk: usize, expert_inter: usize) !Kernels {
         const d = ctx.d;
         var glue = try ops.Kernels.load(d);
         errdefer glue.unload();
@@ -59,6 +71,22 @@ pub const Kernels = struct {
             try tk.reserveMoe(256 * topk * expert_inter);
             tfq5 = tk;
         }
+        const cap_major = try ctx.attribute(.compute_capability_major);
+        const cap_minor = try ctx.attribute(.compute_capability_minor);
+        const is_sm72 = (cap_major == 7 and cap_minor == 2);
+        attn.use_decode_sm72 = is_sm72 and (attn.attn_decode_sm72 != null);
+        lm.use_sm72 = is_sm72 and (lm.gate_norm_sm72 != null) and (lm.gate_down_tc_sm72 != null) and (lm.gate_up_tc_sm72 != null) and (lm.gate_down_decode_sm72 != null);
+        const xavier_mode = hi2.modeFromEnv(envSlice("TF_XAVIER_MODE"));
+        const xavier_dense = !isEnvZero(envSlice("TF_XAVIER_DENSE"));
+        const xavier_profile = isEnvOne(envSlice("TF_XAVIER_PROFILE"));
+        const xavier_eager = isEnvOne(envSlice("TF_XAVIER_EAGER"));
+        attn.kv_i8_mode = kvModeFromEnv(envSlice("TF_XAVIER_KV_INT8"), is_sm72, xavier_mode, attn.hasKvI8());
+        attn.pv_i8 = is_sm72 and (attn.kv_i8_mode == 1) and !isEnvZero(envSlice("TF_XAVIER_PV_INT8"));
+        var hi2_k: ?hi2.Kernels = null;
+        errdefer if (hi2_k) |*hk| hk.unload();
+        if (has_hi2 or is_sm72) {
+            hi2_k = try hi2.Kernels.load(d);
+        }
         return .{
             .glue = glue,
             .attn = attn,
@@ -68,10 +96,16 @@ pub const Kernels = struct {
             .draws = try cuda.sample.Draws.resolve(sample_mod),
             .tfq3 = tfq3,
             .tfq5 = tfq5,
+            .hi2 = hi2_k,
+            .xavier_mode = xavier_mode,
+            .xavier_dense = xavier_dense and (hi2_k != null),
+            .xavier_profile = xavier_profile,
+            .xavier_eager = xavier_eager,
         };
     }
     pub fn deinit(k: *Kernels) void {
         if (k.tfq5) |*tk| tk.unload();
+        if (k.hi2) |*hk| hk.unload();
         if (k.tfq3) |*tk| tk.unload();
         k.sample_mod.unload();
         if (k.draft) |*draft| draft.unload();
@@ -80,6 +114,35 @@ pub const Kernels = struct {
         k.attn.unload();
         k.glue.unload();
         k.* = undefined;
+    }
+
+    fn envSlice(name: [:0]const u8) ?[]const u8 {
+        const p = std.c.getenv(name) orelse return null;
+        return std.mem.span(p);
+    }
+
+    fn isEnvZero(v: ?[]const u8) bool {
+        return isEnvEq(v, "0");
+    }
+
+    fn isEnvOne(v: ?[]const u8) bool {
+        return isEnvEq(v, "1");
+    }
+
+    fn kvModeFromEnv(v: ?[]const u8, is_sm72: bool, mode: hi2.Mode, ready: bool) u8 {
+        if (!is_sm72 or !ready) return 0;
+        const raw = v orelse return if (mode == .int8) 1 else 0;
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        if (s.len == 0) return if (mode == .int8) 1 else 0;
+        if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false")) return 0;
+        if (std.mem.eql(u8, s, "2")) return 2;
+        if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true")) return 1;
+        return if (mode == .int8) 1 else 0;
+    }
+
+    fn isEnvEq(v: ?[]const u8, want: []const u8) bool {
+        const s = v orelse return false;
+        return std.mem.eql(u8, std.mem.trim(u8, s, " \t\r\n"), want);
     }
 };
 
@@ -409,7 +472,7 @@ pub const Model = struct {
             .route_pick = try m.alloc(rows * c.experts * 4),
             .route_weights = try m.alloc(rows * c.experts * 4),
             .moe_out = try m.alloc(rows * h * 2),
-            .moe_scratch = try m.alloc(try modelopt.scratchBytes(rows, c.topk, h, c.expert_inter)),
+            .moe_scratch = try m.alloc(@max(try modelopt.scratchBytes(rows, c.topk, h, c.expert_inter), hi2.scratchBytes(rows, c.topk, h, c.expert_inter, c.experts))),
             .hidden = try m.alloc(rows * h * 2),
             .logits = try m.alloc(round_rows * c.unpadded_vocab * 4),
         };

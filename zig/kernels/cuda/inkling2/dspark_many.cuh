@@ -74,11 +74,6 @@ extern "C" __global__ void __launch_bounds__(64) tf_ink2_dsp_qk_many(QkArgs a, c
 extern "C" __global__ void __launch_bounds__(256) tf_ink2_dsp_attn_many(AttnArgs a, const DspStream* __restrict__ st, int layer,
                                                                         int maxc) {
     using namespace ink2d;
-    __shared__ float sq[kMaxQ][kD];
-    __shared__ uint16_t sk[kKT][kD + 8];
-    __shared__ uint16_t sv[kKT][kD];
-    __shared__ float sp[kMaxQ][kKT];
-    __shared__ float sm[kMaxQ], sl[kMaxQ], sa[kMaxQ];
     const DspStream& S = st[blockIdx.z];
     const int lo = S.lo[layer], hi = S.p + a.T - 1;
     if (static_cast<int>(blockIdx.x) > hi / kChunk - lo / kChunk) return;
@@ -90,6 +85,96 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_dsp_attn_many(AttnArgs
     float* po = a.po + static_cast<size_t>(blockIdx.z) * maxc * nqt * kD;
     float* pml = a.pml + static_cast<size_t>(blockIdx.z) * maxc * nqt * 2;
     const int k0 = max(lo, c * kChunk), k1 = min(hi + 1, (c + 1) * kChunk);
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 720
+    __shared__ __align__(16) __half sq_h[kMaxQ][kD];
+    __shared__ __align__(16) __half sk_h[kKT][kD + 8];
+    __shared__ __align__(16) uint16_t sv[kKT][kD];
+    __shared__ float sp[kMaxQ][kKT];
+    __shared__ float sm[kMaxQ], sl[kMaxQ], sa[kMaxQ];
+    for (int idx8 = tid * 8; idx8 < nq * kD; idx8 += blockDim.x * 8) {
+        const int qi = idx8 / kD, col = idx8 % kD;
+        const uint4 qv = __ldg(reinterpret_cast<const uint4*>(aq + (static_cast<size_t>(qi / g) * a.hq + j * g + qi % g) * kD + col));
+        const uint32_t qu[4] = {qv.x, qv.y, qv.z, qv.w};
+        __half2* dst = reinterpret_cast<__half2*>(&sq_h[qi][col]);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            dst[q] = __floats2half2_rn(bf(static_cast<uint16_t>(qu[q] & 0xffffu)), bf(static_cast<uint16_t>(qu[q] >> 16)));
+        }
+    }
+    for (int qi = tid; qi < nq; qi += blockDim.x) {
+        sm[qi] = -INFINITY;
+        sl[qi] = 0.0f;
+    }
+    const int d = tid & (kD - 1), half = tid >> 7;
+    float o[kMaxQ / 2];
+    for (int r = 0; r < kMaxQ / 2; ++r) o[r] = 0.0f;
+    __syncthreads();
+    for (int kt = k0; kt < k1; kt += kKT) {
+        const int nk = min(kKT, k1 - kt);
+        for (int idx8 = tid * 8; idx8 < nk * kD; idx8 += blockDim.x * 8) {
+            const int kk = idx8 / kD, col = idx8 % kD;
+            const size_t at = (static_cast<size_t>((kt + kk) % a.ring) * a.hk + j) * kD + col;
+            const uint4 kv = __ldg(reinterpret_cast<const uint4*>(kc + at));
+            const uint4 vv = __ldg(reinterpret_cast<const uint4*>(vc + at));
+            *reinterpret_cast<uint4*>(&sv[kk][col]) = vv;
+            const uint32_t ku[4] = {kv.x, kv.y, kv.z, kv.w};
+            __half2* kd = reinterpret_cast<__half2*>(&sk_h[kk][col]);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                kd[q] = __floats2half2_rn(bf(static_cast<uint16_t>(ku[q] & 0xffffu)), bf(static_cast<uint16_t>(ku[q] >> 16)));
+            }
+        }
+        __syncthreads();
+        for (int idx = tid; idx < nq * kKT; idx += blockDim.x) {
+            const int qi = idx / kKT, kk = idx % kKT;
+            float s = -INFINITY;
+            if (kk < nk) {
+                const __half2* q2 = reinterpret_cast<const __half2*>(sq_h[qi]);
+                const __half2* k2 = reinterpret_cast<const __half2*>(sk_h[kk]);
+                float acc = 0.0f;
+                for (int blk = 0; blk < 64; blk += 16) {
+                    __half2 s2 = __hmul2(q2[blk + 0], k2[blk + 0]);
+#pragma unroll
+                    for (int dd = 1; dd < 16; ++dd) s2 = __hfma2(q2[blk + dd], k2[blk + dd], s2);
+                    const float2 sf = __half22float2(s2);
+                    acc += sf.x + sf.y;
+                }
+                s = acc * a.scale;
+            }
+            sp[qi][kk] = s;
+        }
+        __syncthreads();
+        for (int qi = tid; qi < nq; qi += blockDim.x) {
+            float mx = sm[qi];
+            for (int kk = 0; kk < nk; ++kk) mx = fmaxf(mx, sp[qi][kk]);
+            const float al = expf(sm[qi] - mx);
+            float sum = 0.0f;
+            for (int kk = 0; kk < nk; ++kk) {
+                const float p = expf(sp[qi][kk] - mx);
+                sp[qi][kk] = p;
+                sum += p;
+            }
+            sl[qi] = sl[qi] * al + sum;
+            sm[qi] = mx;
+            sa[qi] = al;
+        }
+        __syncthreads();
+        for (int r = 0; r < kMaxQ / 2; ++r) {
+            const int qi = half * (kMaxQ / 2) + r;
+            if (qi >= nq) break;
+            float acc = o[r] * sa[qi];
+            for (int kk = 0; kk < nk; ++kk) acc += sp[qi][kk] * bf(sv[kk][d]);
+            o[r] = acc;
+        }
+        __syncthreads();
+    }
+#else
+    __shared__ float sq[kMaxQ][kD];
+    __shared__ uint16_t sk[kKT][kD + 8];
+    __shared__ uint16_t sv[kKT][kD];
+    __shared__ float sp[kMaxQ][kKT];
+    __shared__ float sm[kMaxQ], sl[kMaxQ], sa[kMaxQ];
     for (int idx = tid; idx < nq * kD; idx += blockDim.x) {
         const int qi = idx / kD, d = idx % kD;
         sq[qi][d] = bf(aq[(static_cast<size_t>(qi / g) * a.hq + j * g + qi % g) * kD + d]);
@@ -146,6 +231,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_dsp_attn_many(AttnArgs
         }
         __syncthreads();
     }
+#endif
     for (int r = 0; r < kMaxQ / 2; ++r) {
         const int qi = half * (kMaxQ / 2) + r;
         if (qi >= nq) break;
@@ -196,14 +282,50 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_dsp_ctx_many(const uin
     const uint16_t* w = W + static_cast<size_t>(o) * (2 * R + 2 * C) + 2 * R;
     float acc[kMaxRows];
     for (int r = 0; r < kMaxRows; ++r) acc[r] = 0.0f;
-    for (int k = lane; k < 2 * C; k += 32) {
-        const float wk = bf(w[k]);
-        if (k < C) {
-            for (int r = 0; r < kMaxRows; ++r)
-                if (r < rows) acc[r] += wk * bf(hidden[static_cast<size_t>(r) * C + k]);
-        } else {
-            const float f = wk * bf(frnn[k - C]);
-            for (int r = 0; r < kMaxRows; ++r) acc[r] += f;
+    if ((C & 7) == 0 && (R & 7) == 0) {
+        for (int k = lane * 8; k < 2 * C; k += 32 * 8) {
+            const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w + k));
+            const uint32_t wu[4] = {wv.x, wv.y, wv.z, wv.w};
+            float wf[8];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                wf[2 * q] = bf(static_cast<uint16_t>(wu[q] & 0xffffu));
+                wf[2 * q + 1] = bf(static_cast<uint16_t>(wu[q] >> 16));
+            }
+            if (k < C) {
+                for (int r = 0; r < kMaxRows; ++r) {
+                    if (r < rows) {
+                        const uint4 hv = __ldg(reinterpret_cast<const uint4*>(hidden + static_cast<size_t>(r) * C + k));
+                        const uint32_t hu[4] = {hv.x, hv.y, hv.z, hv.w};
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            acc[r] += wf[2 * q] * bf(static_cast<uint16_t>(hu[q] & 0xffffu)) +
+                                      wf[2 * q + 1] * bf(static_cast<uint16_t>(hu[q] >> 16));
+                        }
+                    }
+                }
+            } else {
+                const uint4 fv = __ldg(reinterpret_cast<const uint4*>(frnn + (k - C)));
+                const uint32_t fu[4] = {fv.x, fv.y, fv.z, fv.w};
+                float f = 0.0f;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    f += wf[2 * q] * bf(static_cast<uint16_t>(fu[q] & 0xffffu)) +
+                         wf[2 * q + 1] * bf(static_cast<uint16_t>(fu[q] >> 16));
+                }
+                for (int r = 0; r < kMaxRows; ++r) acc[r] += f;
+            }
+        }
+    } else {
+        for (int k = lane; k < 2 * C; k += 32) {
+            const float wk = bf(w[k]);
+            if (k < C) {
+                for (int r = 0; r < kMaxRows; ++r)
+                    if (r < rows) acc[r] += wk * bf(hidden[static_cast<size_t>(r) * C + k]);
+            } else {
+                const float f = wk * bf(frnn[k - C]);
+                for (int r = 0; r < kMaxRows; ++r) acc[r] += f;
+            }
         }
     }
     for (int r = 0; r < kMaxRows; ++r) {

@@ -17,6 +17,11 @@ pub const loadReaders = prefetching.configured;
 
 /// The checkpoint's shard paths by name: model.safetensors.index.json's weight map, else every model*.safetensors.
 pub fn shardFiles(gpa: std.mem.Allocator, io: Io, dir: []const u8) ![][:0]u8 {
+    return shardFilesExcluding(gpa, io, dir, &.{});
+}
+
+/// Like `shardFiles`, skipping indexed shards whose keys all match an excluded prefix.
+pub fn shardFilesExcluding(gpa: std.mem.Allocator, io: Io, dir: []const u8, exclude: []const []const u8) ![][:0]u8 {
     var names: std.ArrayList([:0]u8) = .empty;
     errdefer {
         for (names.items) |n| gpa.free(n);
@@ -32,6 +37,15 @@ pub fn shardFiles(gpa: std.mem.Allocator, io: Io, dir: []const u8) ![][:0]u8 {
         defer seen.deinit(gpa);
         var it = (try index_format.weightMap(parsed.value)).iterator();
         while (it.next()) |e| {
+            const key = e.key_ptr.*;
+            var skip_key = false;
+            for (exclude) |prefix| {
+                if (std.mem.startsWith(u8, key, prefix)) {
+                    skip_key = true;
+                    break;
+                }
+            }
+            if (skip_key) continue;
             const file = e.value_ptr.string;
             if ((try seen.getOrPut(gpa, file)).found_existing) continue;
             try names.ensureUnusedCapacity(gpa, 1);
@@ -83,7 +97,19 @@ pub const Checkpoint = struct {
 
     /// Every shard of `dir`, mapped.
     pub fn openModel(gpa: std.mem.Allocator, io: Io, dir: []const u8) !Checkpoint {
-        return openModelPrefix(gpa, io, dir, null);
+        return openModelExcluding(gpa, io, dir, &.{});
+    }
+    /// Every shard of `dir` needed for non-excluded tensors, mapped.
+    pub fn openModelExcluding(gpa: std.mem.Allocator, io: Io, dir: []const u8, exclude: []const []const u8) !Checkpoint {
+        try @import("save_guard").check(io, dir);
+        const paths = try shardFilesExcluding(gpa, io, dir, exclude);
+        defer freeShardFiles(gpa, paths);
+        var ck: Checkpoint = .{ .gpa = gpa, .io = io };
+        errdefer ck.close();
+        try ck.files.ensureTotalCapacityPrecise(gpa, paths.len);
+        for (paths) |p| ck.files.appendAssumeCapacity(try st.File.openPrefixes(gpa, io, p, &.{}));
+        try @import("checkpoint_bindings.zig").validateExcluding(gpa, io, dir, paths, ck.files.items, &.{}, exclude);
+        return ck;
     }
     pub fn openModelPrefix(gpa: std.mem.Allocator, io: Io, dir: []const u8, prefix: ?[]const u8) !Checkpoint {
         return openModelPrefixes(gpa, io, dir, if (prefix) |p| &.{p} else &.{});

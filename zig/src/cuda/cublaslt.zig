@@ -20,8 +20,9 @@ pub const Heuristic = extern struct {
     reserved: [4]c_int,
 };
 
-pub const DataType = enum(c_int) { f32 = 0, f16 = 2, bf16 = 14 };
+pub const DataType = enum(c_int) { f32 = 0, f16 = 2, i8 = 3, i32 = 10, bf16 = 14 };
 pub const compute_32f: c_int = 68;
+pub const compute_32i: c_int = 70;
 pub const Op = enum(c_int) { n = 0, t = 1 };
 pub const Order = enum(c_int) { col = 0, row = 1 };
 
@@ -76,7 +77,7 @@ pub const Library = struct {
 
     /// The CUDA 13 soname first, then the unversioned link name; on Windows the toolkit's DLL.
     pub fn open() Error!Library {
-        const names: []const []const u8 = if (@import("builtin").os.tag == .windows) &.{"cublasLt64_13.dll"} else &.{ "libcublasLt.so.13", "libcublasLt.so" };
+        const names: []const []const u8 = if (@import("builtin").os.tag == .windows) &.{"cublasLt64_13.dll"} else &.{ "libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so" };
         for (names) |path| {
             return openCandidate(path) catch |e| switch (e) {
                 error.LibraryUnavailable => continue,

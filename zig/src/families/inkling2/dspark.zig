@@ -2,10 +2,27 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const core = @import("core");
+const dsp = @import("dspark_ops.zig");
 const wts = @import("loop_weights.zig");
+const hi2 = @import("hi2.zig");
 
 const DeviceBuffer = cuda.DeviceBuffer;
 const Lane = cuda.qmmf.Weight;
+
+pub const DenseWeight = struct {
+    bf16: u64 = 0,
+    i8: ?hi2.DenseInt8 = null,
+    n: usize = 0,
+    k: usize = 0,
+};
+
+pub const Hi2Proj = struct {
+    qkv: DenseWeight,
+    ctx_kv: DenseWeight,
+    o: DenseWeight,
+    gu: DenseWeight,
+    down: DenseWeight,
+};
 
 pub const hidden = 2304;
 pub const query = 3072;
@@ -43,11 +60,75 @@ pub const Weights = struct {
     rnn: u64, // bf16 [768][5120]
     rnn_b: u64,
     unembed: Lane, // packed BF16 copy of the target's output table
+    hi2_proj: ?[3]Hi2Proj = null,
+    hi2_unembed_bf16: u64 = 0,
+    hi2_unembed_i8: ?hi2.DenseInt8 = null,
+    hi2_unembed_i4: ?hi2.DenseInt4Asym = null,
+    hi2_phi_i8: ?hi2.DenseInt8 = null,
+    hi2_beta: u64 = 0,
     buffers: std.ArrayList(DeviceBuffer) = .empty,
 
     pub fn deinit(w: *Weights, gpa: std.mem.Allocator) void {
         for (w.buffers.items) |*b| b.free();
         w.buffers.deinit(gpa);
+    }
+
+    pub fn prepareFactored(
+        w: *Weights,
+        gpa: std.mem.Allocator,
+        d: *const cuda.Driver,
+        hk: *const hi2.Kernels,
+        dk: *const dsp.Kernels,
+        st: cuda.Stream,
+        valid: usize,
+    ) !void {
+        if (w.hi2_unembed_i8 == null) return;
+        if (dk.transpose_bf16 == null or dk.transpose_quant_phi_i8 == null or dk.final_logits_i8_s1 == null or dk.final_logits_i8_s2 == null) return;
+        if (std.c.getenv("TF_DSPARK_FACTORED")) |raw| {
+            const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            if (std.mem.eql(u8, trimmed, "0") or std.ascii.eqlIgnoreCase(trimmed, "false")) return;
+        }
+        const align256 = struct {
+            fn f(v: usize) usize {
+                return std.mem.alignForward(usize, v, 256);
+            }
+        }.f;
+
+        const phi_i8_bytes = align256(valid * rank);
+        const phi_sc_bytes = align256(valid * 4);
+        const beta_bytes = align256(valid * 4);
+        var phi_buf = try DeviceBuffer.alloc(d, phi_i8_bytes + phi_sc_bytes + beta_bytes);
+        errdefer phi_buf.free();
+
+        const phi_i8_ptr = phi_buf.ptr;
+        const phi_sc_ptr = phi_buf.ptr + phi_i8_bytes;
+        const beta_ptr = phi_sc_ptr + phi_sc_bytes;
+
+        var hw_t = try DeviceBuffer.alloc(d, align256(rank * hidden * 2));
+        defer {
+            st.synchronize() catch {};
+            hw_t.free();
+        }
+        var phi_t = try DeviceBuffer.alloc(d, align256(rank * valid * 2));
+        defer {
+            st.synchronize() catch {};
+            phi_t.free();
+        }
+        var tmp_part = try DeviceBuffer.alloc(d, align256(rank * hidden) + align256(rank * 4));
+        defer {
+            st.synchronize() catch {};
+            tmp_part.free();
+        }
+
+        try dsp.transposeBf16(dk, st, w.hidden_w, hw_t.ptr, hidden, rank);
+        try hi2.denseGemm(hk, st, .int8, hw_t.ptr, w.hi2_unembed_bf16, w.hi2_unembed_i8, phi_t.ptr, tmp_part.ptr, rank, valid, hidden, true, false);
+        try hi2.denseGemm(hk, st, .int8, w.hidden_b, w.hi2_unembed_bf16, w.hi2_unembed_i8, beta_ptr, tmp_part.ptr, 1, valid, hidden, false, false);
+        try dsp.transposeQuantPhiI8(dk, st, phi_t.ptr, phi_i8_ptr, phi_sc_ptr, valid, rank);
+        try st.synchronize();
+
+        try w.buffers.append(gpa, phi_buf);
+        w.hi2_phi_i8 = .{ .w_i8 = phi_i8_ptr, .scale_f32 = phi_sc_ptr, .rows = @intCast(valid), .cols = rank };
+        w.hi2_beta = beta_ptr;
     }
 };
 
@@ -86,6 +167,27 @@ const Loader = struct {
         for (pieces) |piece| n += piece.rows;
         const src = try l.gpa.alloc(u16, n * k);
         defer l.gpa.free(src);
+        try l.fillJoined(layer, pieces, k, src);
+        const dest = try l.gpa.alloc(u16, cuda.modelopt.padded(n) * k);
+        defer l.gpa.free(dest);
+        cuda.qmmf.packBf16(dest, src, n, k);
+        return cuda.modelopt.bf16Weight(try l.upload(std.mem.sliceAsBytes(dest)), n, k);
+    }
+
+    fn joinedRaw(l: Loader, layer: usize, pieces: []const Piece, k: usize) !DenseWeight {
+        var n: usize = 0;
+        for (pieces) |piece| n += piece.rows;
+        const src = try l.gpa.alloc(u16, n * k);
+        defer l.gpa.free(src);
+        try l.fillJoined(layer, pieces, k, src);
+        return .{
+            .bf16 = try l.upload(std.mem.sliceAsBytes(src)),
+            .n = n,
+            .k = k,
+        };
+    }
+
+    fn fillJoined(l: Loader, layer: usize, pieces: []const Piece, k: usize, src: []u16) !void {
         var at: usize = 0;
         for (pieces) |piece| {
             var name: [96]u8 = undefined;
@@ -94,15 +196,28 @@ const Loader = struct {
             @memcpy(std.mem.sliceAsBytes(src[at..][0 .. piece.rows * k]), t.bytes);
             at += piece.rows * k;
         }
-        const dest = try l.gpa.alloc(u16, cuda.modelopt.padded(n) * k);
-        defer l.gpa.free(dest);
-        cuda.qmmf.packBf16(dest, src, n, k);
-        return cuda.modelopt.bf16Weight(try l.upload(std.mem.sliceAsBytes(dest)), n, k);
     }
 };
 
 /// Load mtp.safetensors and a packed target unembedding for the shared BF16 matmul lane.
 pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, target_dir: []const u8, dir: []const u8, vocab: usize, valid: usize) !Weights {
+    return loadWith(gpa, io, d, target_dir, dir, vocab, valid, null, null, null, .int8);
+}
+
+/// Load mtp.safetensors using either hi2 dense kernels (sm < 80, sharing target unembed) or qmmf.Lane (sm >= 80).
+pub fn loadWith(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    d: *const cuda.Driver,
+    target_dir: []const u8,
+    dir: []const u8,
+    vocab: usize,
+    valid: usize,
+    hk: ?*const hi2.Kernels,
+    stream: ?cuda.Stream,
+    target_w: ?*const wts.Weights,
+    mode: hi2.Mode,
+) !Weights {
     var ck: core.checkpoint.Checkpoint = .{ .gpa = gpa, .io = io };
     defer ck.close();
     ck.add(dir, "mtp.safetensors") catch |e| {
@@ -111,9 +226,21 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, target_di
     };
     var w: Weights = undefined;
     w.buffers = .empty;
+    w.hi2_proj = null;
+    w.hi2_unembed_bf16 = 0;
+    w.hi2_unembed_i8 = null;
+    w.hi2_unembed_i4 = null;
+    w.hi2_phi_i8 = null;
+    w.hi2_beta = 0;
     errdefer w.deinit(gpa);
     const l: Loader = .{ .gpa = gpa, .d = d, .ck = &ck, .w = &w };
     var dflare: [4 * hidden]u16 = undefined;
+    const use_hi2 = hk != null;
+    var hi2_proj_tmp: [3]Hi2Proj = undefined;
+    if (use_hi2) {
+        w.proj = std.mem.zeroes([3]Proj);
+        w.unembed = std.mem.zeroes(Lane);
+    }
     for (0..3) |i| {
         var b: [96]u8 = undefined;
         const n = struct {
@@ -121,23 +248,39 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, target_di
                 return std.fmt.bufPrint(buf, "layers.{d}.{s}", .{ layer, s });
             }
         }.at;
-        w.proj[i] = .{
-            .qkv = try l.joined(i, &.{
-                .{ .suffix = "self_attn.q_proj.weight", .rows = query },
-                .{ .suffix = "self_attn.k_proj.weight", .rows = kv },
-                .{ .suffix = "self_attn.v_proj.weight", .rows = kv },
-            }, hidden),
-            .ctx_kv = try l.joined(i, &.{
-                .{ .suffix = "self_attn.k_proj_ctx.weight", .rows = kv },
-                .{ .suffix = "self_attn.v_proj_ctx.weight", .rows = kv },
-            }, hidden),
-            .o = try l.joined(i, &.{.{ .suffix = "self_attn.o_proj.weight", .rows = hidden }}, query),
-            .gu = try l.joined(i, &.{
-                .{ .suffix = "mlp.gate_proj.weight", .rows = inter },
-                .{ .suffix = "mlp.up_proj.weight", .rows = inter },
-            }, hidden),
-            .down = try l.joined(i, &.{.{ .suffix = "mlp.down_proj.weight", .rows = hidden }}, inter),
+        const qkv_pieces = [_]Loader.Piece{
+            .{ .suffix = "self_attn.q_proj.weight", .rows = query },
+            .{ .suffix = "self_attn.k_proj.weight", .rows = kv },
+            .{ .suffix = "self_attn.v_proj.weight", .rows = kv },
         };
+        const ctx_pieces = [_]Loader.Piece{
+            .{ .suffix = "self_attn.k_proj_ctx.weight", .rows = kv },
+            .{ .suffix = "self_attn.v_proj_ctx.weight", .rows = kv },
+        };
+        const o_pieces = [_]Loader.Piece{.{ .suffix = "self_attn.o_proj.weight", .rows = hidden }};
+        const gu_pieces = [_]Loader.Piece{
+            .{ .suffix = "mlp.gate_proj.weight", .rows = inter },
+            .{ .suffix = "mlp.up_proj.weight", .rows = inter },
+        };
+        const down_pieces = [_]Loader.Piece{.{ .suffix = "mlp.down_proj.weight", .rows = hidden }};
+
+        if (use_hi2) {
+            hi2_proj_tmp[i] = .{
+                .qkv = try l.joinedRaw(i, &qkv_pieces, hidden),
+                .ctx_kv = try l.joinedRaw(i, &ctx_pieces, hidden),
+                .o = try l.joinedRaw(i, &o_pieces, query),
+                .gu = try l.joinedRaw(i, &gu_pieces, hidden),
+                .down = try l.joinedRaw(i, &down_pieces, inter),
+            };
+        } else {
+            w.proj[i] = .{
+                .qkv = try l.joined(i, &qkv_pieces, hidden),
+                .ctx_kv = try l.joined(i, &ctx_pieces, hidden),
+                .o = try l.joined(i, &o_pieces, query),
+                .gu = try l.joined(i, &gu_pieces, hidden),
+                .down = try l.joined(i, &down_pieces, inter),
+            };
+        }
         w.norms[i] = .{
             .input = try l.raw(try n(&b, i, "input_layernorm.weight"), &.{hidden}),
             .post = try l.raw(try n(&b, i, "post_attention_layernorm.weight"), &.{hidden}),
@@ -174,6 +317,73 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, target_di
     w.markov = try l.raw("markov_head.markov_w1.weight", &.{ markov_vocab, rank });
     w.rnn = try l.raw("markov_head.rnn_proj.weight", &.{ 3 * rank, 2 * hidden + 2 * rank });
     w.rnn_b = try l.raw("markov_head.rnn_proj.bias", &.{3 * rank});
+    if (use_hi2) {
+        const tw = target_w orelse return error.DSparkMissingTargetWeights;
+        w.hi2_proj = hi2_proj_tmp;
+        w.hi2_unembed_bf16 = tw.unembed;
+        w.hi2_unembed_i8 = tw.unembed_i8;
+        if (mode == .int8) {
+            const st = stream orelse return error.DSparkMissingStream;
+            const align256 = struct {
+                fn f(v: usize) usize {
+                    return std.mem.alignForward(usize, v, 256);
+                }
+            }.f;
+            var total: usize = 0;
+            for (w.hi2_proj.?) |p| {
+                inline for (.{ p.qkv, p.ctx_kv, p.o, p.gu, p.down }) |dw| {
+                    total += align256(dw.n * dw.k) + align256(dw.n * 4);
+                }
+            }
+            var i8_buf = try DeviceBuffer.alloc(d, @max(total, 256));
+            errdefer i8_buf.free();
+            var cur = i8_buf.ptr;
+            const quantOne = struct {
+                fn f(ptr: *u64, k_fn: *const hi2.Kernels, str: cuda.Stream, dw: *DenseWeight) !void {
+                    const w_i8 = ptr.*;
+                    ptr.* += std.mem.alignForward(usize, dw.n * dw.k, 256);
+                    const scale_f32 = ptr.*;
+                    ptr.* += std.mem.alignForward(usize, dw.n * 4, 256);
+                    try hi2.quantizeDenseBf16ToInt8(k_fn, str, dw.bf16, w_i8, scale_f32, dw.n, dw.k);
+                    dw.i8 = .{ .w_i8 = w_i8, .scale_f32 = scale_f32, .rows = @intCast(dw.n), .cols = @intCast(dw.k) };
+                }
+            }.f;
+            for (&w.hi2_proj.?) |*p| {
+                try quantOne(&cur, hk.?, st, &p.qkv);
+                try quantOne(&cur, hk.?, st, &p.ctx_kv);
+                try quantOne(&cur, hk.?, st, &p.o);
+                try quantOne(&cur, hk.?, st, &p.gu);
+                try quantOne(&cur, hk.?, st, &p.down);
+            }
+            const use_i4_unembed = blk: {
+                if (hk.?.quantize_bf16_to_i4_g64_asym == null or hk.?.dense_gemv_i4_g64_asym == null) break :blk false;
+                if (std.c.getenv("TF_DSPARK_UNEMBED_I4")) |env| {
+                    const trimmed = std.mem.trim(u8, std.mem.span(env), " \t\r\n");
+                    break :blk !std.mem.eql(u8, trimmed, "0") and !std.ascii.eqlIgnoreCase(trimmed, "false");
+                }
+                const factored_disabled = if (std.c.getenv("TF_DSPARK_FACTORED")) |raw| blk2: {
+                    const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+                    break :blk2 std.mem.eql(u8, trimmed, "0") or std.ascii.eqlIgnoreCase(trimmed, "false");
+                } else false;
+                break :blk factored_disabled;
+            };
+            if (use_i4_unembed and hidden % 64 == 0 and hidden <= 4096) {
+                const ng = hidden / 64;
+                const ui4_bytes = align256(valid * (hidden / 2)) + align256(valid * ng * 4);
+                var ui4_buf = try DeviceBuffer.alloc(d, @max(ui4_bytes, 256));
+                errdefer ui4_buf.free();
+                const w_i4 = ui4_buf.ptr;
+                const sz_f16 = ui4_buf.ptr + align256(valid * (hidden / 2));
+                try hi2.quantizeDenseBf16ToInt4Asym(hk.?, st, w.hi2_unembed_bf16, w_i4, sz_f16, valid, hidden);
+                w.hi2_unembed_i4 = .{ .w_i4 = w_i4, .sz_f16 = sz_f16, .rows = @intCast(valid), .cols = @intCast(hidden) };
+                try w.buffers.append(gpa, ui4_buf);
+            }
+            try st.synchronize();
+            try w.buffers.append(gpa, i8_buf);
+        }
+        return w;
+    }
+
     var target = try core.Checkpoint.openModelPrefixes(gpa, io, target_dir, &.{"model.llm.unembed.weight"});
     defer target.close();
     const source = try target.expect("model.llm.unembed.weight", .bf16, &.{ vocab, hidden });
@@ -280,5 +490,11 @@ test "a rejected absorb leaves the context's span whole and the next one lands" 
 }
 
 /// The target's embedding and unembedding remain the plain server's exact weights.
-pub const Target = struct { w: *const wts.Weights, lane: *const cuda.qmmf.Lane, unembed: Lane };
+pub const Target = struct {
+    w: *const wts.Weights,
+    lane: ?*const cuda.qmmf.Lane = null,
+    unembed: Lane = undefined,
+    hi2: ?*const hi2.Kernels = null,
+    hi2_mode: hi2.Mode = .int8,
+};
 pub const Head = @import("dspark_head.zig").Head;

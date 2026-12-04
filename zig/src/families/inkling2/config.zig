@@ -126,8 +126,8 @@ pub const Vision = struct {
     eps: f32, // layer_norm_eps
 };
 
-/// Checkpoint quantization declared by config.json: official ModelOpt NVFP4 or an EXL3 pack.
-pub const Quant = enum { modelopt_nvfp4, exl3_kortexa_v1, exl3_mini_v1 };
+/// Checkpoint quantization declared by config.json: official ModelOpt NVFP4, an EXL3 pack, or HI2.
+pub const Quant = enum { modelopt_nvfp4, exl3_kortexa_v1, exl3_mini_v1, hi2 };
 
 pub const Config = struct {
     text: Text,
@@ -400,7 +400,7 @@ fn parseMtp(o: std.json.ObjectMap, t: *const Text, why: *Why) !Mtp {
     return m;
 }
 
-/// Quantization in config.json must be ModelOpt NVFP4 or, on Inkling 2 Small, kortexa-inkling2-exl3-v1.
+/// Quantization in config.json must be ModelOpt NVFP4, HI2 v4.0/v4.1, or (on Inkling 2 Small) kortexa-inkling2-exl3-v1.
 fn quantization(o: std.json.ObjectMap, small: bool, why: *Why) !Quant {
     const v = o.get("quantization_config") orelse return .modelopt_nvfp4;
     const q = if (v == .object) v.object else {
@@ -408,6 +408,24 @@ fn quantization(o: std.json.ObjectMap, small: bool, why: *Why) !Quant {
         return error.Quant;
     };
     const method = text(q, "quant_method") orelse "";
+    if (std.ascii.eqlIgnoreCase(method, "hi2")) {
+        const rot = text(q, "rotation") orelse "";
+        if (!std.mem.eql(u8, rot, "1d_fwht_128")) {
+            why.set("quantization_config: HI2 rotation must be 1d_fwht_128", .{});
+            return error.Quant;
+        }
+        const layout = text(q, "moe_layout") orelse "";
+        if (!std.mem.eql(u8, layout, "stacked")) {
+            why.set("quantization_config: HI2 moe_layout must be stacked", .{});
+            return error.Quant;
+        }
+        const ver = text(q, "format_version") orelse text(q, "version") orelse "";
+        if (!std.mem.eql(u8, ver, "4.0") and !std.mem.eql(u8, ver, "4.1")) {
+            why.set("quantization_config: HI2 format_version/version must be 4.0 or 4.1", .{});
+            return error.Quant;
+        }
+        return .hi2;
+    }
     if (std.ascii.eqlIgnoreCase(method, "exl3")) {
         const fmt = text(q, "format") orelse "";
         if (std.mem.eql(u8, fmt, "kortexa-inkling2-exl3-v1")) {

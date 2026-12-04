@@ -459,3 +459,25 @@ test "precisionsWithDir detects TFPW v3 shards alongside residual safetensors an
     try t.expectEqual(@as(usize, 0), cnt.experts);
     try t.expectEqual(@as(usize, 24), cnt.routers);
 }
+
+test "precisionsWithDir detects HF HI2 v4 stacked experts and rejects wrong dtypes" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var hdr: st.Header = .empty;
+    const e_i32: st.Entry = .{ .dtype = .i32, .rank = 1, .shape = .{ 16, 1, 1, 1, 1 }, .begin = 0, .end = 64 };
+    try hdr.put(a, "model.language_model.layers.0.mlp.experts.gate_up.hi2v4_codes", e_i32);
+    try hdr.put(a, "model.language_model.layers.1.mlp.experts.gate_up.hi2v4_codes", e_i32);
+
+    var prec: [2]plan.Precision = undefined;
+    try names.precisionsWithDir(t.allocator, t.io, hdr, 2, dir, &prec);
+    try t.expectEqual(plan.Precision.hi2, prec[0]);
+    try t.expectEqual(plan.Precision.hi2, prec[1]);
+
+    hdr.getPtr("model.language_model.layers.1.mlp.experts.gate_up.hi2v4_codes").?.dtype = .u8;
+    try t.expectError(error.ExpertFormat, names.precisionsWithDir(t.allocator, t.io, hdr, 2, dir, &prec));
+}

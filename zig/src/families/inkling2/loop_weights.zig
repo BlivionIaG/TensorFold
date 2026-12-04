@@ -6,9 +6,34 @@ const config = @import("config.zig");
 const plan_ = @import("plan.zig");
 const modelopt = @import("modelopt.zig");
 const weights = @import("weights.zig");
+const hi2 = @import("hi2.zig");
 
 pub const Controller = weights.Controller;
 pub const Attention = weights.Attention;
+
+pub const DenseLayerInt8 = struct {
+    wq: ?hi2.DenseInt8 = null,
+    wk: ?hi2.DenseInt8 = null,
+    wv: ?hi2.DenseInt8 = null,
+    wr: ?hi2.DenseInt8 = null,
+    gate: ?hi2.DenseInt8 = null,
+    wo: ?hi2.DenseInt8 = null,
+};
+
+pub const DenseLayerInt4 = struct {
+    wq: ?hi2.DenseInt4Asym = null,
+    wk: ?hi2.DenseInt4Asym = null,
+    wv: ?hi2.DenseInt4Asym = null,
+    wr: ?hi2.DenseInt4Asym = null,
+    gate: ?hi2.DenseInt4Asym = null,
+    wo: ?hi2.DenseInt4Asym = null,
+};
+
+pub fn useDenseInt4() bool {
+    const p = std.c.getenv("TF_XAVIER_DENSE_I4") orelse return false;
+    const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
+    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true");
+}
 
 /// Controller order is q, k, v and MLP, matching loop_math_cuda.messages' message layout.
 pub const Layer = struct {
@@ -21,6 +46,9 @@ pub const Layer = struct {
     experts: modelopt.Layer,
     tfq3_experts: ?cuda.tfq3.MoeLayer = null,
     tfq5_experts: ?cuda.tfq5.MoeLayer = null,
+    hi2_experts: ?hi2.Layer = null,
+    dense_i8: DenseLayerInt8 = .{},
+    dense_i4: DenseLayerInt4 = .{},
     controllers: [4]Controller,
 };
 
@@ -32,6 +60,8 @@ pub const Weights = struct {
     embed_norm: u64 = 0,
     norm: u64 = 0,
     unembed: u64 = 0,
+    unembed_i8: ?hi2.DenseInt8 = null,
+    unembed_i4: ?hi2.DenseInt4Asym = null,
     output_query: u64 = 0,
     attn_queries: []u64 = &.{},
     mlp_queries: []u64 = &.{},
@@ -52,6 +82,125 @@ pub const Weights = struct {
 
     pub fn hasTfq5(w: *const Weights) bool {
         return w.tfq5_tables != null or w.tfq5_layers.items.len > 0;
+    }
+
+    pub fn hasHi2(w: *const Weights) bool {
+        for (w.layers) |l| if (l.hi2_experts != null) return true;
+        return false;
+    }
+
+    /// Repack 3-bit HI2 expert codes in place into SOA-16 layout for SMEM-free warp loads.
+    pub fn repackHi2Experts(w: *Weights, hk: *const hi2.Kernels, s: cuda.Stream) !void {
+        if (hk.repack_3bit == null) return;
+        for (w.layers) |lw| {
+            if (lw.hi2_experts) |hl| {
+                try hi2.repackStack3Bit(hk, s, hl.gate_up);
+                try hi2.repackStack3Bit(hk, s, hl.down);
+            }
+        }
+        try s.synchronize();
+    }
+
+    /// Pre-quantize BF16 dense attention & unembed weights to per-row symmetric INT8 (and optional g64 asym INT4) once at load for sm_72 IMMA/dp4a.
+    pub fn prepareXavierDense(w: *Weights, d: *const cuda.Driver, hk: *const hi2.Kernels, s: cuda.Stream) !void {
+        const align256 = struct {
+            fn f(n: usize) usize {
+                return std.mem.alignForward(usize, n, 256);
+            }
+        }.f;
+        const h: usize = w.c.text.hidden;
+        const c = &w.c.text;
+        var total: usize = 0;
+        for (w.layers, 0..) |_, k_i| {
+            const hd = c.heads(@intCast(k_i));
+            const q_w: usize = @as(usize, hd.q) * hd.dim;
+            const kv_w: usize = @as(usize, hd.kv) * hd.dim;
+            const rel_w: usize = @as(usize, hd.q) * c.d_rel;
+            inline for (.{ .{ q_w, h }, .{ kv_w, h }, .{ kv_w, h }, .{ rel_w, h }, .{ q_w, h }, .{ h, q_w } }) |dims| {
+                total += align256(dims[0] * dims[1]) + align256(dims[0] * 4);
+            }
+        }
+        total += align256(@as(usize, c.unpadded_vocab) * h) + align256(@as(usize, c.unpadded_vocab) * 4);
+        var buf = try cuda.DeviceBuffer.alloc(d, @max(total, 256));
+        w.buffers.append(w.gpa, buf) catch |err| {
+            buf.free();
+            return err;
+        };
+        w.bytes += buf.len;
+        var cur: u64 = buf.ptr;
+        const quantOne = struct {
+            fn f(ptr: *u64, k_fn: *const hi2.Kernels, st: cuda.Stream, src_bf16: u64, n: usize, k_dim: usize) !hi2.DenseInt8 {
+                const w_i8 = ptr.*;
+                ptr.* += std.mem.alignForward(usize, n * k_dim, 256);
+                const scale_f32 = ptr.*;
+                ptr.* += std.mem.alignForward(usize, n * 4, 256);
+                try hi2.quantizeDenseBf16ToInt8(k_fn, st, src_bf16, w_i8, scale_f32, n, k_dim);
+                return .{ .w_i8 = w_i8, .scale_f32 = scale_f32, .rows = @intCast(n), .cols = @intCast(k_dim) };
+            }
+        }.f;
+        for (w.layers, 0..) |*lw, k_i| {
+            const hd = c.heads(@intCast(k_i));
+            const q_w: usize = @as(usize, hd.q) * hd.dim;
+            const kv_w: usize = @as(usize, hd.kv) * hd.dim;
+            const rel_w: usize = @as(usize, hd.q) * c.d_rel;
+            lw.dense_i8 = .{
+                .wq = try quantOne(&cur, hk, s, lw.attn.wq, q_w, h),
+                .wk = try quantOne(&cur, hk, s, lw.attn.wk, kv_w, h),
+                .wv = try quantOne(&cur, hk, s, lw.attn.wv, kv_w, h),
+                .wr = try quantOne(&cur, hk, s, lw.attn.wr, rel_w, h),
+                .gate = try quantOne(&cur, hk, s, lw.attn.gate, q_w, h),
+                .wo = try quantOne(&cur, hk, s, lw.attn.wo, h, q_w),
+            };
+        }
+        w.unembed_i8 = try quantOne(&cur, hk, s, w.unembed, c.unpadded_vocab, h);
+
+        if (useDenseInt4() and hk.quantize_bf16_to_i4_g64_asym != null and hk.dense_gemv_i4_g64_asym != null and h % 64 == 0 and h <= 4096) {
+            var total_i4: usize = 0;
+            for (w.layers, 0..) |_, k_i| {
+                const hd = c.heads(@intCast(k_i));
+                const q_w: usize = @as(usize, hd.q) * hd.dim;
+                const kv_w: usize = @as(usize, hd.kv) * hd.dim;
+                const rel_w: usize = @as(usize, hd.q) * c.d_rel;
+                if (q_w % 64 != 0 or q_w > 4096) return error.BadHi2Shape;
+                inline for (.{ .{ q_w, h }, .{ kv_w, h }, .{ kv_w, h }, .{ rel_w, h }, .{ q_w, h }, .{ h, q_w } }) |dims| {
+                    total_i4 += align256(dims[0] * (dims[1] / 2)) + align256(dims[0] * (dims[1] / 64) * 4);
+                }
+            }
+            total_i4 += align256(@as(usize, c.unpadded_vocab) * (h / 2)) + align256(@as(usize, c.unpadded_vocab) * (h / 64) * 4);
+            var buf4 = try cuda.DeviceBuffer.alloc(d, @max(total_i4, 256));
+            w.buffers.append(w.gpa, buf4) catch |err| {
+                buf4.free();
+                return err;
+            };
+            w.bytes += buf4.len;
+            var cur4: u64 = buf4.ptr;
+            const quantI4 = struct {
+                fn f(ptr: *u64, k_fn: *const hi2.Kernels, st: cuda.Stream, src_bf16: u64, n: usize, k_dim: usize) !hi2.DenseInt4Asym {
+                    const w_i4 = ptr.*;
+                    ptr.* += std.mem.alignForward(usize, n * (k_dim / 2), 256);
+                    const sz_f16 = ptr.*;
+                    ptr.* += std.mem.alignForward(usize, n * (k_dim / 64) * 4, 256);
+                    try hi2.quantizeDenseBf16ToInt4Asym(k_fn, st, src_bf16, w_i4, sz_f16, n, k_dim);
+                    return .{ .w_i4 = w_i4, .sz_f16 = sz_f16, .rows = @intCast(n), .cols = @intCast(k_dim) };
+                }
+            }.f;
+            for (w.layers, 0..) |*lw, k_i| {
+                const hd = c.heads(@intCast(k_i));
+                const q_w: usize = @as(usize, hd.q) * hd.dim;
+                const kv_w: usize = @as(usize, hd.kv) * hd.dim;
+                const rel_w: usize = @as(usize, hd.q) * c.d_rel;
+                lw.dense_i4 = .{
+                    .wq = try quantI4(&cur4, hk, s, lw.attn.wq, q_w, h),
+                    .wk = try quantI4(&cur4, hk, s, lw.attn.wk, kv_w, h),
+                    .wv = try quantI4(&cur4, hk, s, lw.attn.wv, kv_w, h),
+                    .wr = try quantI4(&cur4, hk, s, lw.attn.wr, rel_w, h),
+                    .gate = try quantI4(&cur4, hk, s, lw.attn.gate, q_w, h),
+                    .wo = try quantI4(&cur4, hk, s, lw.attn.wo, h, q_w),
+                };
+            }
+            w.unembed_i4 = try quantI4(&cur4, hk, s, w.unembed, c.unpadded_vocab, h);
+        }
+        try s.synchronize();
     }
 
     pub fn deinit(w: *Weights) void {
@@ -85,6 +234,9 @@ const Loader = struct {
     pub fn experts(l: *Loader, ck: *core.Checkpoint, c: *const config.Config, p: plan_.Plan, i: u32, out: *Layer) !void {
         out.tfq3_experts = null;
         out.tfq5_experts = null;
+        out.hi2_experts = null;
+        out.dense_i8 = .{};
+        out.dense_i4 = .{};
         if (p.layers[i].precision == .tfq5) {
             out.experts = std.mem.zeroes(modelopt.Layer);
             const t5 = l.w.tfq5_tables orelse return error.MissingTfq5Tables;
@@ -94,6 +246,16 @@ const Loader = struct {
             try l.w.tfq5_layers.append(l.w.gpa, owned);
             out.tfq5_experts = owned.layer;
             l.w.bytes += layer_bytes;
+        } else if (p.layers[i].precision == .hi2) {
+            out.experts = std.mem.zeroes(modelopt.Layer);
+            var gu_buf: [128]u8 = undefined;
+            var dn_buf: [128]u8 = undefined;
+            const gu_prefix = try std.fmt.bufPrint(&gu_buf, "model.language_model.layers.{d}.mlp.experts.gate_up.", .{i});
+            const dn_prefix = try std.fmt.bufPrint(&dn_buf, "model.language_model.layers.{d}.mlp.experts.down.", .{i});
+            out.hi2_experts = .{
+                .gate_up = try hi2.uploadStack(l, ck, gu_prefix, c.text.experts, 2, c.text.expert_inter, c.text.hidden),
+                .down = try hi2.uploadStack(l, ck, dn_prefix, c.text.experts, 1, c.text.hidden, c.text.expert_inter),
+            };
         } else if (p.layers[i].precision == .tfq3) {
             out.experts = std.mem.zeroes(modelopt.Layer);
             var fname_buf: [32]u8 = undefined;
@@ -173,16 +335,21 @@ fn loadImpl(gpa: std.mem.Allocator, io_opt: ?std.Io, d: *const cuda.Driver, ck: 
     if (world > 1) _ = try cuda.tfq3_format.tfq_tp.computeExpertRange(c.text.experts, world, rank);
     var any_tfq3 = false;
     var any_tfq5 = false;
+    var extra_hi2: usize = 0;
     for (p.layers[0..c.text.layers]) |layer| {
         switch (layer.precision) {
             .nvfp4, .mxfp8 => {},
             .tfq3 => any_tfq3 = true,
             .tfq5 => any_tfq5 = true,
+            .hi2 => {
+                extra_hi2 = try std.math.add(usize, extra_hi2, hi2.extraStackBytes(c.text.experts, 2));
+                extra_hi2 = try std.math.add(usize, extra_hi2, hi2.extraStackBytes(c.text.experts, 1));
+            },
             .exl3 => return error.UnsupportedExpertFormat,
         }
     }
     if ((any_tfq3 or any_tfq5) and (io_opt == null or dir_opt == null)) return error.UnsupportedExpertFormat;
-    const total = try checkpointBytes(ck);
+    const total = try std.math.add(usize, try checkpointBytes(ck), extra_hi2);
     var arena = try cuda.DeviceBuffer.alloc(d, @max(total, 256));
     var w: Weights = .{ .gpa = gpa, .c = c.*, .p = p };
     errdefer w.deinit();

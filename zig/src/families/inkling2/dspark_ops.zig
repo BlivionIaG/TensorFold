@@ -71,6 +71,10 @@ pub const Kernels = struct {
     many: Many,
     mini_tap: cuda.Function,
     mini_hidden: cuda.Function,
+    transpose_bf16: ?cuda.Function = null,
+    transpose_quant_phi_i8: ?cuda.Function = null,
+    final_logits_i8_s1: ?cuda.Function = null,
+    final_logits_i8_s2: ?cuda.Function = null,
 
     pub fn load(d: *const cuda.Driver) !Kernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -95,6 +99,10 @@ pub const Kernels = struct {
             .pick_rows = try mod.function("tf_ink2_dsp_pick_rows"),
             .mini_tap = try mod.function("tf_ink2_mini_tap"),
             .mini_hidden = try mod.function("tf_ink2_mini_hidden"),
+            .transpose_bf16 = mod.function("tf_ink2_dsp_transpose_bf16") catch null,
+            .transpose_quant_phi_i8 = mod.function("tf_ink2_dsp_transpose_quant_phi_i8") catch null,
+            .final_logits_i8_s1 = mod.function("tf_ink2_dsp_final_logits_i8_stage1") catch null,
+            .final_logits_i8_s2 = mod.function("tf_ink2_dsp_final_logits_i8_stage2") catch null,
             .many = .{
                 .qk = try mod.function("tf_ink2_dsp_qk_many"),
                 .attn = try mod.function("tf_ink2_dsp_attn_many"),
@@ -396,6 +404,72 @@ pub fn miniHidden(k: *const Kernels, s: cuda.Stream, y: u64, stride: usize, late
     for ([_]u64{ latent, w, bias, out }) |v| a.add(v);
     for ([_]i32{ int(width), int(r) }) |v| a.add(v);
     try go(k.mini_hidden, s, .{ .x = @intCast((width + 255) / 256), .y = @intCast(n) }, 256, &a);
+}
+
+/// Transpose BF16 [rows][cols] into [cols][rows].
+pub fn transposeBf16(k: *const Kernels, s: cuda.Stream, in_ptr: u64, out_ptr: u64, rows: usize, cols: usize) !void {
+    const f = k.transpose_bf16 orelse return error.BuiltWithoutKernels;
+    var a: cuda.Args = .{};
+    a.add(in_ptr);
+    a.add(out_ptr);
+    a.add(int(rows));
+    a.add(int(cols));
+    try cuda.launch.launch(f, .{
+        .grid = .{ .x = @intCast((cols + 31) / 32), .y = @intCast((rows + 31) / 32) },
+        .block = .{ .x = 32, .y = 8 },
+    }, s, &a);
+}
+
+/// Transpose and row-quantize BF16 Phi^T [rank][valid] to INT8 Phi [valid][rank] + FP32 scales [valid].
+pub fn transposeQuantPhiI8(k: *const Kernels, s: cuda.Stream, phi_t: u64, phi_i8: u64, phi_sc: u64, valid: usize, r: usize) !void {
+    const f = k.transpose_quant_phi_i8 orelse return error.BuiltWithoutKernels;
+    if (r != rank) return error.Inkling2DraftShape;
+    var a: cuda.Args = .{};
+    for ([_]u64{ phi_t, phi_i8, phi_sc }) |v| a.add(v);
+    a.add(int(valid));
+    a.add(int(r));
+    try go(f, s, .{ .x = @intCast((valid + 31) / 32) }, 256, &a);
+}
+
+/// Fused factored greedy logits + softcap + top1 + softmax probability into `walk` & `probs`.
+pub fn finalLogitsI8(
+    k: *const Kernels,
+    s: cuda.Stream,
+    base: u64,
+    base_ld: usize,
+    phi_i8: u64,
+    phi_sc: u64,
+    beta: u64,
+    latent: u64,
+    cap: f32,
+    valid: usize,
+    n_streams: usize,
+    blocks_v: usize,
+    partials: u64,
+    walk: u64,
+    probs: u64,
+    t: usize,
+    step: usize,
+) !void {
+    const s1 = k.final_logits_i8_s1 orelse return error.BuiltWithoutKernels;
+    const s2 = k.final_logits_i8_s2 orelse return error.BuiltWithoutKernels;
+    var a1: cuda.Args = .{};
+    for ([_]u64{ base, phi_i8, phi_sc, beta, latent }) |v| a1.add(v);
+    a1.add(cap);
+    a1.add(int(valid));
+    a1.add(@as(i64, @intCast(base_ld)));
+    a1.add(int(blocks_v));
+    a1.add(partials);
+    try go(s1, s, .{ .x = @intCast(blocks_v), .y = @intCast(n_streams) }, 256, &a1);
+
+    var a2: cuda.Args = .{};
+    a2.add(partials);
+    a2.add(int(blocks_v));
+    a2.add(walk);
+    a2.add(probs);
+    a2.add(int(t));
+    a2.add(int(step));
+    try go(s2, s, .{ .x = @intCast(n_streams) }, 256, &a2);
 }
 
 test "dspark ops: argument structs keep dspark.cu's layouts; chunks by absolute position" {

@@ -12,7 +12,7 @@ const dspark = @import("dspark.zig");
 const cuda_dspark = @import("cuda_dspark.zig");
 
 pub const model_type = "inkling2_loop";
-pub const formats: []const []const u8 = &.{ "modelopt-mixed", "tfq3", "tfq5" };
+pub const formats: []const []const u8 = &.{ "modelopt-mixed", "tfq3", "tfq5", "hi2" };
 pub const kept_view = @import("cuda_disk.zig").View(Owned);
 pub const default_context: i64 = 1_048_576;
 pub const max_segments: u32 = 1;
@@ -102,7 +102,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     };
     try loop.validateLoad(&c, 1, false);
     if (o.context == 0 or o.context > c.text.max_context or o.context > std.math.maxInt(u32)) return error.BadLoopCache;
-    var ck = try core.Checkpoint.openModel(gpa, io, dir);
+    var ck = try core.Checkpoint.openModelExcluding(gpa, io, dir, &.{"model.visual."});
     defer ck.close();
     try ck.skip("model.visual."); // The checkpoint carries Small's tower; text-only Mini never loads or executes it.
     var precisions: [config.max_layers]plan_.Precision = undefined;
@@ -117,10 +117,12 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     errdefer w.deinit();
     if (ck.unused() != 0) return error.UnusedCheckpointTensor;
     ck.release();
-    var k = try engine.Kernels.loadWith(ctx, w.hasTfq3(), w.hasTfq5(), c.text.hidden, c.text.topk, c.text.expert_inter);
+    var k = try engine.Kernels.loadWith(ctx, w.hasTfq3(), w.hasTfq5(), w.hasHi2(), c.text.hidden, c.text.topk, c.text.expert_inter);
     errdefer k.deinit();
     var stream = try cuda.Stream.init(ctx.d, true);
     errdefer stream.deinit();
+    if (k.hi2 != null) try w.repackHi2Experts(&k.hi2.?, stream);
+    if (k.useDenseHi2() and k.xavier_mode == .int8) try w.prepareXavierDense(ctx.d, &k.hi2.?, stream);
     var m = try engine.Model.init(gpa, ctx.d, stream, &w, o.context);
     errdefer m.deinit();
     var be = try backend.Backend.init(gpa, ctx.d, &m, &k, stream);
@@ -207,6 +209,8 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
 
 test "Mini native registration and refusal wording are explicit" {
     try std.testing.expectEqualStrings("inkling2_loop", model_type);
+    try std.testing.expectEqual(@as(usize, 3), formats.len);
+    try std.testing.expectEqualStrings("hi2", formats[2]);
     try std.testing.expect(max_segments == 1 and prompt_rows == 2048 and window_rows == 16);
     try std.testing.expectEqual(16, engine.max_slots); // the stream cap explain() names
     for ([_]anyerror{ error.Inkling2LoopOneRankOnly, error.Inkling2LoopTextOnly, error.Inkling2CapturedKernels, error.Inkling2TooManyStreams }) |err| {

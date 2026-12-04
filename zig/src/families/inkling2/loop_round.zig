@@ -9,6 +9,7 @@ const modelopt = @import("modelopt.zig");
 const loop_math = @import("loop_math_cuda.zig");
 const engine = @import("loop_engine.zig");
 const dspark = @import("dspark.zig");
+const hi2 = @import("hi2.zig");
 
 const Model = engine.Model;
 const Kernels = engine.Kernels;
@@ -25,6 +26,49 @@ fn tapChannel(visit: plan.Visit) ?usize {
     const channel = std.mem.indexOfScalar(u32, &engine.tap_layers, visit.cache_slot) orelse return null;
     return if (channel < engine.tap_layers.len - 1) channel else null;
 }
+
+const RoundProf = struct {
+    s: cuda.Stream,
+    a: cuda.Event,
+    b: cuda.Event,
+    tot_a: cuda.Event,
+    tot_b: cuda.Event,
+    acc: [10]f64 = @splat(0),
+
+    fn init(s: cuda.Stream) !RoundProf {
+        var a = try cuda.Event.init(s.d, true);
+        errdefer a.deinit();
+        var b = try cuda.Event.init(s.d, true);
+        errdefer b.deinit();
+        var tot_a = try cuda.Event.init(s.d, true);
+        errdefer tot_a.deinit();
+        const tot_b = try cuda.Event.init(s.d, true);
+        return .{ .s = s, .a = a, .b = b, .tot_a = tot_a, .tot_b = tot_b };
+    }
+    fn deinit(p: *RoundProf) void {
+        p.tot_b.deinit();
+        p.tot_a.deinit();
+        p.b.deinit();
+        p.a.deinit();
+    }
+    fn begin(p: *RoundProf) !void {
+        try p.a.record(p.s);
+    }
+    fn end(p: *RoundProf, idx: usize) !void {
+        try p.b.record(p.s);
+        try p.b.synchronize();
+        p.acc[idx] += @as(f64, try cuda.Event.elapsedMs(p.a, p.b));
+    }
+    fn finish(p: *RoundProf, rows: usize, heads: usize) !void {
+        try p.tot_b.record(p.s);
+        try p.tot_b.synchronize();
+        const tot = try cuda.Event.elapsedMs(p.tot_a, p.tot_b);
+        std.debug.print(
+            "PROFILE rows={d} heads={d} tot={d:.2} mix={d:.2} qkv={d:.2} convkv={d:.2} aprep={d:.2} attend={d:.2} wo={d:.2} rtr={d:.2} moe={d:.2} mconv={d:.2} unemb={d:.2}\n",
+            .{ rows, heads, tot, p.acc[0], p.acc[1], p.acc[2], p.acc[3], p.acc[4], p.acc[5], p.acc[6], p.acc[7], p.acc[8], p.acc[9] },
+        );
+    }
+};
 
 /// A stream's rows of the shared scratch.
 pub const Part = struct { slot: usize, p0: usize, row0: usize, n: usize };
@@ -76,7 +120,7 @@ pub fn runPrepared(m: *Model, k: *const Kernels, s: cuda.Stream, f: *const Frame
     var body = Body{ .m = m, .k = k, .f = f, .head0 = head0, .heads = heads, .record = record };
     const key = graphs.keyOf(f.parts[0..f.streams], head0, heads, record, m.s.taps != 0, m.taps != 0);
     const fp = cuda.graph_cache.fingerprintOf(&.{ m.caches.ptr, m.s.ids, m.s.partial_a, m.s.taps, m.taps, @intFromPtr(k), @intFromPtr(m.w) });
-    const supported = k.tfq3 == null and k.tfq5 == null;
+    const supported = k.tfq3 == null and k.tfq5 == null and !k.xavier_profile and !k.xavier_eager;
     try m.graphs.run(m.gpa, m.d, s, if (supported) key else null, fp, .{ .ctx = &body, .run = Body.run });
 }
 
@@ -142,20 +186,26 @@ fn prepare(m: *Model, s: cuda.Stream, chains: []const Chain, head0: usize, heads
     try m.upload(s, m.s.seg_of, std.mem.sliceAsBytes(seg_of[0..rows]));
     try m.upload(s, m.s.segs, std.mem.sliceAsBytes(segs[0..chains.len]));
     try m.upload(s, m.s.tiles, std.mem.sliceAsBytes(tiles[0 .. groups.len * 2 * max_tiles]));
+    for (parts[0..chains.len]) |p| m.recorded[p.slot] = record;
     return .{ .parts = parts, .groups = group_buf, .streams = chains.len, .n_groups = groups.len, .rows = rows };
 }
 
 /// Only device work over staged metadata; direct execution and graphs call this same function.
 pub fn launches(m: *Model, k: *const Kernels, s: cuda.Stream, f: *const Frame, head0: usize, heads: usize, record: bool) !void {
+    var prof_storage: ?RoundProf = if (k.xavier_profile) try RoundProf.init(s) else null;
+    defer if (prof_storage) |*pr| pr.deinit();
+    if (prof_storage) |*pr| try pr.tot_a.record(s);
+    const prof_opt: *?RoundProf = &prof_storage;
+
     const c = m.w.c.text;
     const h: usize = c.hidden;
+    const lp = c.loop.?;
     const rows = f.rows;
     const ps = f.parts[0..f.streams];
     const groups = f.groups[0..f.n_groups];
     const keep = m.slot;
     defer m.slot = keep;
     for (ps) |p| {
-        m.recorded[p.slot] = record;
         m.slot = p.slot;
         if (record) try m.copy(s, m.slots[p.slot].backup.ptr, m.slotBase() + m.layout.at(0).conv_offset, m.layout.bytes - m.layout.at(0).conv_offset);
     }
@@ -164,7 +214,6 @@ pub fn launches(m: *Model, k: *const Kernels, s: cuda.Stream, f: *const Frame, h
     var partial = m.s.partial_a;
     var next = m.s.partial_b;
     var n_blocks: usize = 0;
-    const lp = c.loop.?;
 
     for (m.w.p.visits[0..m.w.p.n_visits], 0..) |visit, vi| {
         if (m.s.taps != 0) {
@@ -181,6 +230,7 @@ pub fn launches(m: *Model, k: *const Kernels, s: cuda.Stream, f: *const Frame, h
             n_blocks = 1; // block zero is the embedding; later passes never inherit completed blocks
         }
         const messages = visit.hasMessages();
+        if (prof_opt.*) |*pr| try pr.begin();
         if (messages) {
             const core_j = visit.layer - lp.core_start;
             try loop_math.messages(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm + 2 * core_j * h * 4, m.w.cross_kv + 2 * core_j * h * 4, m.s.messages, rows, 1, h, c.eps);
@@ -208,6 +258,7 @@ pub fn launches(m: *Model, k: *const Kernels, s: cuda.Stream, f: *const Frame, h
         } else {
             try ops.mix(&k.glue, s, m.mixArgs(blocks, partial, query, lw.attn.norms, m.s.normalized, nq, true, rows));
         }
+        if (prof_opt.*) |*pr| try pr.end(0);
         const u_q = m.s.normalized;
         const u_k = if (layer.kind == .global or messages) m.s.normalized + norm_stride else u_q;
         const u_v = if (layer.kind == .global or messages) m.s.normalized + 2 * norm_stride else u_q;
@@ -215,9 +266,92 @@ pub fn launches(m: *Model, k: *const Kernels, s: cuda.Stream, f: *const Frame, h
         const kv_width: usize = @as(usize, layer.heads.kv) * layer.heads.dim;
         const rel_width: usize = @as(usize, layer.heads.q) * c.d_rel;
         const taps: usize = @as(usize, layer.heads.kv) * config.conv_taps;
-        try loop_math.projectQkv(&k.loop, s, u_q, u_k, u_v, lw.attn.wq, lw.attn.wk, lw.attn.wv, m.s.q_raw, m.s.k_raw, m.s.v_raw, rows, h, q_width, kv_width);
-        try ops.rowdot(&k.glue, s, u_q, lw.attn.wr, m.s.rel_raw, rows, rel_width, h, true, false);
-        try ops.rowdot(&k.glue, s, u_q, lw.attn.gate, m.s.gate, rows, q_width, h, true, false);
+        if (prof_opt.*) |*pr| try pr.begin();
+        if (k.useDenseHi2()) {
+            const hk = &k.hi2.?;
+            const same_qkv = (u_k == u_q and u_v == u_q);
+            const contiguous_qkv = same_qkv or (u_k == u_q + norm_stride and u_v == u_q + 2 * norm_stride);
+            const use_i4_qkv = rows <= 8 and k.xavier_mode == .int8 and h % 64 == 0 and h <= 4096 and rows * h <= 24576 and
+                lw.dense_i4.wq != null and lw.dense_i4.wr != null and lw.dense_i4.gate != null and hk.dense_gemv_i4_g64_asym != null;
+            if (use_i4_qkv) {
+                const multi4_all = contiguous_qkv and hk.dense_gemv_i4_g64_asym_multi != null and lw.dense_i4.wk != null and lw.dense_i4.wv != null;
+                if (multi4_all) {
+                    const q_rows: usize = if (same_qkv) rows else 3 * rows;
+                    const kv_row: [2]i32 = if (same_qkv) .{ 0, 0 } else .{ @intCast(rows), @intCast(2 * rows) };
+                    try hi2.quantizeActivation(hk, s, k.xavier_mode, u_q, m.s.moe_scratch, q_rows, h);
+                    try hi2.denseGemvI4AsymMultiPreQuantized(hk, s, m.s.moe_scratch, q_rows, rows, h, &.{
+                        .{ .w_i4 = lw.dense_i4.wq.?, .out = m.s.q_raw, .n = q_width, .x_row = 0 },
+                        .{ .w_i4 = lw.dense_i4.wr.?, .out = m.s.rel_raw, .n = rel_width, .x_row = 0 },
+                        .{ .w_i4 = lw.dense_i4.gate.?, .out = m.s.gate, .n = q_width, .x_row = 0 },
+                        .{ .w_i4 = lw.dense_i4.wk.?, .out = m.s.k_raw, .n = kv_width, .x_row = kv_row[0] },
+                        .{ .w_i4 = lw.dense_i4.wv.?, .out = m.s.v_raw, .n = kv_width, .x_row = kv_row[1] },
+                    });
+                } else {
+                    try hi2.quantizeActivation(hk, s, k.xavier_mode, u_q, m.s.moe_scratch, rows, h);
+                    if (hk.dense_gemv_i4_g64_asym_multi != null) {
+                        try hi2.denseGemvI4AsymMultiPreQuantized(hk, s, m.s.moe_scratch, rows, rows, h, &.{
+                            .{ .w_i4 = lw.dense_i4.wq.?, .out = m.s.q_raw, .n = q_width, .x_row = 0 },
+                            .{ .w_i4 = lw.dense_i4.wr.?, .out = m.s.rel_raw, .n = rel_width, .x_row = 0 },
+                            .{ .w_i4 = lw.dense_i4.gate.?, .out = m.s.gate, .n = q_width, .x_row = 0 },
+                        });
+                    } else {
+                        try hi2.denseGemvI4AsymPreQuantized(hk, s, lw.dense_i4.wq.?, m.s.q_raw, m.s.moe_scratch, rows, q_width, h, true, false);
+                        try hi2.denseGemvI4AsymPreQuantized(hk, s, lw.dense_i4.wr.?, m.s.rel_raw, m.s.moe_scratch, rows, rel_width, h, true, false);
+                        try hi2.denseGemvI4AsymPreQuantized(hk, s, lw.dense_i4.gate.?, m.s.gate, m.s.moe_scratch, rows, q_width, h, true, false);
+                    }
+                    if (same_qkv and lw.dense_i4.wk != null and lw.dense_i4.wv != null) {
+                        try hi2.denseGemvI4AsymPreQuantized(hk, s, lw.dense_i4.wk.?, m.s.k_raw, m.s.moe_scratch, rows, kv_width, h, true, false);
+                        try hi2.denseGemvI4AsymPreQuantized(hk, s, lw.dense_i4.wv.?, m.s.v_raw, m.s.moe_scratch, rows, kv_width, h, true, false);
+                    } else if (lw.dense_i4.wk != null and lw.dense_i4.wv != null) {
+                        try hi2.denseGemvI4Asym(hk, s, u_k, lw.dense_i4.wk.?, m.s.k_raw, m.s.moe_scratch, rows, kv_width, h, true, false);
+                        try hi2.denseGemvI4Asym(hk, s, u_v, lw.dense_i4.wv.?, m.s.v_raw, m.s.moe_scratch, rows, kv_width, h, true, false);
+                    } else {
+                        try hi2.denseGemm(hk, s, k.xavier_mode, u_k, lw.attn.wk, lw.dense_i8.wk, m.s.k_raw, m.s.moe_scratch, rows, kv_width, h, true, false);
+                        try hi2.denseGemm(hk, s, k.xavier_mode, u_v, lw.attn.wv, lw.dense_i8.wv, m.s.v_raw, m.s.moe_scratch, rows, kv_width, h, true, false);
+                    }
+                }
+            } else {
+                const multi_qrg = rows <= 8 and rows * h <= 24576 and k.xavier_mode == .int8 and h % 16 == 0 and hk.dense_gemv_i8_multi != null and
+                    lw.dense_i8.wq != null and lw.dense_i8.wr != null and lw.dense_i8.gate != null;
+                const multi_all = multi_qrg and contiguous_qkv and lw.dense_i8.wk != null and lw.dense_i8.wv != null;
+                if (multi_all) {
+                    const q_rows: usize = if (same_qkv) rows else 3 * rows;
+                    const kv_row: [2]i32 = if (same_qkv) .{ 0, 0 } else .{ @intCast(rows), @intCast(2 * rows) };
+                    try hi2.quantizeActivation(hk, s, k.xavier_mode, u_q, m.s.moe_scratch, q_rows, h);
+                    try hi2.denseGemvMultiPreQuantized(hk, s, m.s.moe_scratch, q_rows, rows, h, &.{
+                        .{ .w_i8 = lw.dense_i8.wq.?, .out = m.s.q_raw, .n = q_width, .x_row = 0 },
+                        .{ .w_i8 = lw.dense_i8.wr.?, .out = m.s.rel_raw, .n = rel_width, .x_row = 0 },
+                        .{ .w_i8 = lw.dense_i8.gate.?, .out = m.s.gate, .n = q_width, .x_row = 0 },
+                        .{ .w_i8 = lw.dense_i8.wk.?, .out = m.s.k_raw, .n = kv_width, .x_row = kv_row[0] },
+                        .{ .w_i8 = lw.dense_i8.wv.?, .out = m.s.v_raw, .n = kv_width, .x_row = kv_row[1] },
+                    });
+                } else {
+                    try hi2.quantizeActivation(hk, s, k.xavier_mode, u_q, m.s.moe_scratch, rows, h);
+                    if (multi_qrg) {
+                        try hi2.denseGemvMultiPreQuantized(hk, s, m.s.moe_scratch, rows, rows, h, &.{
+                            .{ .w_i8 = lw.dense_i8.wq.?, .out = m.s.q_raw, .n = q_width, .x_row = 0 },
+                            .{ .w_i8 = lw.dense_i8.wr.?, .out = m.s.rel_raw, .n = rel_width, .x_row = 0 },
+                            .{ .w_i8 = lw.dense_i8.gate.?, .out = m.s.gate, .n = q_width, .x_row = 0 },
+                        });
+                    } else {
+                        try hi2.denseGemmPreQuantized(hk, s, k.xavier_mode, u_q, lw.attn.wq, lw.dense_i8.wq, m.s.q_raw, m.s.moe_scratch, rows, q_width, h, true, false);
+                        try hi2.denseGemmPreQuantized(hk, s, k.xavier_mode, u_q, lw.attn.wr, lw.dense_i8.wr, m.s.rel_raw, m.s.moe_scratch, rows, rel_width, h, true, false);
+                        try hi2.denseGemmPreQuantized(hk, s, k.xavier_mode, u_q, lw.attn.gate, lw.dense_i8.gate, m.s.gate, m.s.moe_scratch, rows, q_width, h, true, false);
+                    }
+                    if (same_qkv) {
+                        try hi2.denseGemmPreQuantized(hk, s, k.xavier_mode, u_k, lw.attn.wk, lw.dense_i8.wk, m.s.k_raw, m.s.moe_scratch, rows, kv_width, h, true, false);
+                        try hi2.denseGemmPreQuantized(hk, s, k.xavier_mode, u_v, lw.attn.wv, lw.dense_i8.wv, m.s.v_raw, m.s.moe_scratch, rows, kv_width, h, true, false);
+                    } else {
+                        try hi2.denseGemm(hk, s, k.xavier_mode, u_k, lw.attn.wk, lw.dense_i8.wk, m.s.k_raw, m.s.moe_scratch, rows, kv_width, h, true, false);
+                        try hi2.denseGemm(hk, s, k.xavier_mode, u_v, lw.attn.wv, lw.dense_i8.wv, m.s.v_raw, m.s.moe_scratch, rows, kv_width, h, true, false);
+                    }
+                }
+            }
+        } else {
+            try loop_math.projectQkv(&k.loop, s, u_q, u_k, u_v, lw.attn.wq, lw.attn.wk, lw.attn.wv, m.s.q_raw, m.s.k_raw, m.s.v_raw, rows, h, q_width, kv_width);
+            try ops.rowdot(&k.glue, s, u_q, lw.attn.wr, m.s.rel_raw, rows, rel_width, h, true, false);
+            try ops.rowdot(&k.glue, s, u_q, lw.attn.gate, m.s.gate, rows, q_width, h, true, false);
+        }
         try ops.rowdot(&k.glue, s, u_q, lw.attn.sink, m.s.sink, rows, layer.heads.q, h, true, false);
 
         const geometry = m.layerGeometry(visit.layer);
@@ -227,10 +361,12 @@ pub fn launches(m: *Model, k: *const Kernels, s: cuda.Stream, f: *const Frame, h
             try ops.rowdot(&k.glue, s, if (kind == 0) u_k else u_v, if (kind == 0) lw.attn.k_dynamic else lw.attn.v_dynamic, dyn_out, rows, taps, h, false, false);
             try loop_math.roundBf16(&k.loop, s, dyn_out, dyn_out, rows * taps);
         };
+        if (prof_opt.*) |*pr| try pr.end(1);
         const kind_i: usize = @intFromBool(dynamic);
         const stride = attention.slotsFor(geometry, m.context);
         const part_capacity = prompt_rows * layer.heads.q * stride;
         const prep: attention.Prep = .{ .qk_clip = c.qk_clip, .rel_clip = c.rel_clip, .floor = @floatFromInt(c.log_floor), .alpha = c.log_alpha, .eps = c.eps };
+        if (prof_opt.*) |*pr| try pr.begin();
         for (0..2) |kind| try convAll(m, k, s, ps, record, visit.cache_slot, kind, .{
             .x = if (kind == 0) m.s.k_raw else m.s.v_raw,
             .state = 0,
@@ -243,6 +379,7 @@ pub fn launches(m: *Model, k: *const Kernels, s: cuda.Stream, f: *const Frame, h
             .rows = 0,
             .mode = 0,
         }, .{ .x = kv_width * 2, .dyn = taps * 4, .out = kv_width * 2 });
+        if (prof_opt.*) |*pr| try pr.end(2);
         m.slot = 0; // every group's caches count from slot 0's (Seg.off)
         const cache = m.cacheOf(visit.cache_slot);
         for (groups, 0..) |g, gi| {
@@ -261,11 +398,25 @@ pub fn launches(m: *Model, k: *const Kernels, s: cuda.Stream, f: *const Frame, h
             };
             const q_prepared = m.s.q_prepared + r0 * q_width * 2;
             const rel_prepared = m.s.rel_prepared + r0 * rel_width * 2;
+            if (prof_opt.*) |*pr| try pr.begin();
             try attention.prep(&k.attn, s, r, geometry, prep, .{ m.s.q_raw + r0 * q_width * 2, m.s.k_conv + r0 * kv_width * 2, m.s.v_conv + r0 * kv_width * 2, m.s.rel_raw + r0 * rel_width * 2 }, .{ lw.attn.q_scale, lw.attn.rel_scale }, q_prepared, rel_prepared, cache);
             try attention.relTable(&k.attn, s, r, rel_prepared, lw.attn.rel_proj, m.s.rel_table);
+            if (prof_opt.*) |*pr| try pr.end(3);
+            if (prof_opt.*) |*pr| try pr.begin();
             try attention.attend(&k.attn, s, r, geometry, stride, part_capacity, q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink + r0 * layer.heads.q * 2, m.s.gate + r0 * q_width * 2, m.s.attn_heads + r0 * q_width * 2);
+            if (prof_opt.*) |*pr| try pr.end(4);
         }
-        try ops.rowdot(&k.glue, s, m.s.attn_heads, lw.attn.wo, m.s.attn_out, rows, h, q_width, true, false);
+        if (prof_opt.*) |*pr| try pr.begin();
+        if (k.useDenseHi2()) {
+            const hk = &k.hi2.?;
+            if (rows <= 8 and k.xavier_mode == .int8 and lw.dense_i4.wo != null and q_width % 64 == 0 and q_width <= 4096 and rows * q_width <= 24576 and hk.dense_gemv_i4_g64_asym != null) {
+                try hi2.denseGemvI4Asym(hk, s, m.s.attn_heads, lw.dense_i4.wo.?, m.s.attn_out, m.s.moe_scratch, rows, h, q_width, true, false);
+            } else {
+                try hi2.denseGemm(hk, s, k.xavier_mode, m.s.attn_heads, lw.attn.wo, lw.dense_i8.wo, m.s.attn_out, m.s.moe_scratch, rows, h, q_width, true, false);
+            }
+        } else {
+            try ops.rowdot(&k.glue, s, m.s.attn_heads, lw.attn.wo, m.s.attn_out, rows, h, q_width, true, false);
+        }
 
         if (layer.boundary) {
             try m.copy(s, m.s.blocks[n_blocks], partial, rows * h * 2);
@@ -282,24 +433,52 @@ pub fn launches(m: *Model, k: *const Kernels, s: cuda.Stream, f: *const Frame, h
             .rows = 0,
             .mode = 1,
         }, .{ .x = h * 2, .base = h * 2, .resid = h * 4 });
+        if (prof_opt.*) |*pr| try pr.end(5);
 
         const mlp_query = m.w.mlp_queries[visit.layer];
         const mlp_blocks = m.s.blocks[0..n_blocks];
+        if (prof_opt.*) |*pr| try pr.begin();
         if (messages) {
             try loop_math.ar(&k.loop, s, m.arBlocks(mlp_blocks, m.s.t, mlp_query, m.s.raw, 1, false, rows));
             const ctl = lw.controllers[3];
-            try loop_math.gate(&k.loop, s, m.s.raw, m.s.messages + 3 * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.raw, rows, h, c.eps);
+            try loop_math.gateWithScratch(&k.loop, s, m.s.raw, m.s.messages + 3 * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.raw, m.s.moe_scratch, rows, h, c.eps);
             try ops.mix(&k.glue, s, m.mixArgs(&.{}, m.s.raw, 0, .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, rows));
         } else {
             try ops.mix(&k.glue, s, m.mixArgs(mlp_blocks, m.s.t, mlp_query, .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, rows));
         }
-        try ops.rowdot(&k.glue, s, m.s.normalized, lw.router, m.s.route_scores, rows, c.experts, h, false, true);
+        if (k.useDenseHi2()) {
+            const hk = &k.hi2.?;
+            if (rows <= 8 and h <= 2560 and h % 8 == 0 and hk.router_bf16 != null) {
+                try hi2.routerBf16(hk, s, m.s.normalized, lw.router, m.s.route_scores, rows, c.experts, h, false, true);
+            } else {
+                try hi2.denseGemm(hk, s, .fp16, m.s.normalized, lw.router, null, m.s.route_scores, m.s.moe_scratch, rows, c.experts, h, false, true);
+            }
+        } else {
+            try ops.rowdot(&k.glue, s, m.s.normalized, lw.router, m.s.route_scores, rows, c.experts, h, false, true);
+        }
         try ops.topk(&k.glue, s, m.s.route_scores, lw.router_bias, m.s.route_pick, m.s.route_weights, rows, c.experts, c.topk, c.route_scale);
+        if (prof_opt.*) |*pr| try pr.end(6);
+        if (prof_opt.*) |*pr| try pr.begin();
+        var fused_combine_conv = false;
         if (lw.tfq5_experts) |tl| {
             const tk = if (k.tfq5) |*t| t else return error.Tfq5NotLoaded;
             const b = modelopt.layout(m.s.moe_scratch, rows, c.topk, h, c.expert_inter);
             try tk.moeSoftcap(s, tl, m.s.normalized, h, m.s.route_pick, c.topk, b.down, c.topk, rows, c.topk, c.gate_cap, c.up_cap, false, false);
             try modelopt.combine(&k.moe, s, m.s.route_pick, m.s.route_weights, b.down, m.s.moe_out, rows, h, c.topk, c.experts);
+        } else if (lw.hi2_experts) |hl| {
+            const hk = if (k.hi2) |*x| x else return error.Hi2NotLoaded;
+            if (ps.len == 1 and ps[0].row0 == 0 and ps[0].n == rows and rows <= 32 and hk.moe_combine_conv != null) {
+                fused_combine_conv = true;
+                m.slot = ps[0].slot;
+                try hi2.runMoeWithCombineConv(hk, s, hl, k.xavier_mode, m.s.normalized, m.s.route_pick, m.s.route_weights, next, m.s.moe_scratch, rows, h, c.expert_inter, c.topk, c.experts, c.gate_cap, c.up_cap, .{
+                    .state = m.convOf(visit.cache_slot, 3),
+                    .conv_w = lw.mlp_conv,
+                    .resid = m.s.t,
+                    .hist = if (record) m.histOf(visit.cache_slot, 3) else 0,
+                });
+            } else {
+                try hi2.runMoe(hk, s, hl, k.xavier_mode, m.s.normalized, m.s.route_pick, m.s.route_weights, m.s.moe_out, m.s.moe_scratch, rows, h, c.expert_inter, c.topk, c.experts, c.gate_cap, c.up_cap);
+            }
         } else if (lw.tfq3_experts) |tl| {
             const tk = if (k.tfq3) |*t| t else return error.Tfq3NotLoaded;
             const b = modelopt.layout(m.s.moe_scratch, rows, c.topk, h, c.expert_inter);
@@ -308,17 +487,21 @@ pub fn launches(m: *Model, k: *const Kernels, s: cuda.Stream, f: *const Frame, h
         } else {
             try modelopt.run(&k.moe, s, lw.experts, .{ .gate = c.gate_cap, .up = c.up_cap }, m.s.normalized, h, m.s.route_pick, m.s.route_weights, rows, c.topk, m.s.moe_out, m.s.moe_scratch);
         }
-        try convAll(m, k, s, ps, record, visit.cache_slot, 3, .{
-            .x = m.s.moe_out,
-            .state = 0,
-            .w = lw.mlp_conv,
-            .resid = m.s.t,
-            .out = next,
-            .x_bf16 = 1,
-            .c = @intCast(h),
-            .rows = 0,
-            .mode = 2,
-        }, .{ .x = h * 2, .resid = h * 4, .out = h * 2 });
+        if (prof_opt.*) |*pr| try pr.end(7);
+        if (prof_opt.*) |*pr| try pr.begin();
+        if (!fused_combine_conv) {
+            try convAll(m, k, s, ps, record, visit.cache_slot, 3, .{
+                .x = m.s.moe_out,
+                .state = 0,
+                .w = lw.mlp_conv,
+                .resid = m.s.t,
+                .out = next,
+                .x_bf16 = 1,
+                .c = @intCast(h),
+                .rows = 0,
+                .mode = 2,
+            }, .{ .x = h * 2, .resid = h * 4, .out = h * 2 });
+        }
         std.mem.swap(u64, &partial, &next);
 
         if (visit.layer + 1 == lp.core_start) try m.copy(s, m.s.prelude, partial, rows * h * 2);
@@ -326,19 +509,54 @@ pub fn launches(m: *Model, k: *const Kernels, s: cuda.Stream, f: *const Frame, h
             try m.copy(s, m.s.bank0, m.s.blocks[n_blocks - 1], rows * h * 2);
             try m.copy(s, m.s.bank1, partial, rows * h * 2);
         }
+        if (prof_opt.*) |*pr| try pr.end(8);
     }
 
-    if (heads == 0 and m.s.taps == 0 and m.taps == 0) return;
+    if (heads == 0 and m.s.taps == 0 and m.taps == 0) {
+        if (prof_opt.*) |*pr| try pr.finish(rows, heads);
+        return;
+    }
+    if (prof_opt.*) |*pr| try pr.begin();
     try ops.mix(&k.glue, s, m.mixArgs(m.s.blocks[0..n_blocks], partial, m.w.output_query, .{ m.w.norm, m.w.norm, m.w.norm }, m.s.hidden, 1, true, rows));
     if (m.s.taps != 0) {
         const dk = if (k.draft) |*dk| dk else return error.DSparkKernelsMissing;
         try @import("dspark_ops.zig").miniTap(dk, s, m.s.hidden, m.s.taps, rows, dspark.taps.len - 1, h);
     }
     if (m.taps != 0) try m.captureTap(s, m.s.hidden, rows, 0, engine.tap_layers.len - 1);
-    if (heads == 0) return;
-    try ops.rowdot(&k.glue, s, m.s.hidden + head0 * h * 2, m.w.unembed, m.s.logits, heads, c.unpadded_vocab, h, false, false);
-    try loop_math.roundBf16(&k.loop, s, m.s.logits, m.s.logits, heads * c.unpadded_vocab);
-    try ops.softcap(&k.glue, s, m.s.logits, heads * c.unpadded_vocab, c.logit_cap);
+    if (heads == 0) {
+        if (prof_opt.*) |*pr| {
+            try pr.end(9);
+            try pr.finish(rows, heads);
+        }
+        return;
+    }
+    var fused_cap = false;
+    if (k.useDenseHi2()) {
+        const hk = &k.hi2.?;
+        if (heads <= 8 and k.xavier_mode == .int8 and m.w.unembed_i4 != null and h % 64 == 0 and h <= 4096 and heads * h <= 24576 and hk.dense_gemv_i4_g64_asym != null) {
+            if (c.logit_cap > 0 and hk.dense_gemv_i4_g64_asym_cap != null) {
+                fused_cap = true;
+                try hi2.denseGemvI4AsymCap(hk, s, m.s.hidden + head0 * h * 2, m.w.unembed_i4.?, m.s.logits, m.s.moe_scratch, heads, c.unpadded_vocab, h, c.logit_cap);
+            } else {
+                try hi2.denseGemvI4Asym(hk, s, m.s.hidden + head0 * h * 2, m.w.unembed_i4.?, m.s.logits, m.s.moe_scratch, heads, c.unpadded_vocab, h, false, false);
+            }
+        } else if (heads <= 8 and k.xavier_mode == .int8 and m.w.unembed_i8 != null and c.logit_cap > 0 and hk.dense_gemv_i8_cap != null) {
+            fused_cap = true;
+            try hi2.denseGemvI8Cap(hk, s, m.s.hidden + head0 * h * 2, m.w.unembed_i8.?, m.s.logits, m.s.moe_scratch, heads, c.unpadded_vocab, h, c.logit_cap);
+        } else {
+            try hi2.denseGemm(hk, s, k.xavier_mode, m.s.hidden + head0 * h * 2, m.w.unembed, m.w.unembed_i8, m.s.logits, m.s.moe_scratch, heads, c.unpadded_vocab, h, false, false);
+        }
+    } else {
+        try ops.rowdot(&k.glue, s, m.s.hidden + head0 * h * 2, m.w.unembed, m.s.logits, heads, c.unpadded_vocab, h, false, false);
+    }
+    if (!fused_cap) {
+        try loop_math.roundBf16(&k.loop, s, m.s.logits, m.s.logits, heads * c.unpadded_vocab);
+        try ops.softcap(&k.glue, s, m.s.logits, heads * c.unpadded_vocab, c.logit_cap);
+    }
+    if (prof_opt.*) |*pr| {
+        try pr.end(9);
+        try pr.finish(rows, heads);
+    }
 }
 
 /// Bytes a row of each of a conv's row arrays (0: the field is unused or null).

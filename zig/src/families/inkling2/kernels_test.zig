@@ -213,3 +213,58 @@ test "inkling2 loop gateRoles: a bad shape is refused with Inkling2LoopGateShape
     try t.expectEqual(@as(usize, 1), Fake.count);
     try t.expectEqual([3]u32{ 129, pairs, 1 }, Fake.grids[7]);
 }
+
+test "inkling2 kernels: sm_72 fused sliding and split-K 256 global decode dispatch" {
+    var d: cuda.Driver = undefined;
+    d.api.cuLaunchKernel = Fake.launch;
+    const fun = struct {
+        fn of(drv: *const cuda.Driver, i: usize) cuda.Function {
+            return .{ .d = drv, .handle = @ptrFromInt(i) };
+        }
+    };
+    const kern: k.Kernels = .{
+        .mod = .{ .d = &d, .handle = null },
+        .prep = fun.of(&d, 1),
+        .prep_kv_i8 = fun.of(&d, 1),
+        .rel_table = fun.of(&d, 2),
+        .attn = fun.of(&d, 3),
+        .attn_kv_i8 = fun.of(&d, 3),
+        .attn_fold = fun.of(&d, 3),
+        .attn_fold_kv_i8 = fun.of(&d, 3),
+        .attn_decode_sm72 = fun.of(&d, 3),
+        .attn_decode_sm72_g3 = fun.of(&d, 3),
+        .attn_decode_sm72_g3_kv_i8 = fun.of(&d, 3),
+        .attn_decode_sm72_g3_sliding_fused_i8 = fun.of(&d, 5),
+        .attn_decode_sm72_g3_global_i8 = fun.of(&d, 6),
+        .attn_sliding_fused_sm72 = fun.of(&d, 7),
+        .merge = fun.of(&d, 4),
+        .pmod = .{ .d = &d, .handle = null },
+        .attn_prompt = fun.of(&d, 3),
+        .attn_prompt_kv_i8 = fun.of(&d, 3),
+        .use_decode_sm72 = true,
+        .kv_i8_mode = 1,
+        .pv_i8 = true,
+    };
+    const s: cuda.Stream = .{ .d = &d, .handle = null };
+    const gl = k.Layer.global(262144);
+    const sl = k.Layer.sliding(1024, 2048);
+    // Single-row sliding INT8 decode when within 1 chunk launches fused kernel (id 5) once with no merge launch.
+    Fake.count = 0;
+    const dec_sl_short: k.Rows = .{ .rows = 1, .heads = 24, .kv_heads = 8, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = 1, .last_pos = 155 };
+    try k.attend(&kern, s, dec_sl_short, sl, k.slotsFor(sl, 262144), 2048 * 24 * 16, 0, .{ .k = 0, .v = 0 }, 0, 0, 0, 0, 0, 0);
+    try t.expectEqual(@as(usize, 1), Fake.count);
+    try t.expectEqual([3]u32{ 1, 8, 1 }, Fake.grids[4]);
+    // Global INT8 decode at <=2 rows and <8192 pos upgrades to 64 sub-chunks (id 6) + merge (id 4).
+    Fake.count = 0;
+    const dec_r: k.Rows = .{ .rows = 1, .heads = 24, .kv_heads = 8, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = 1, .last_pos = 1024 };
+    try k.attend(&kern, s, dec_r, gl, 1, 2048 * 24 * 16, 0, .{ .k = 0, .v = 0 }, 0, 0, 0, 0, 0, 0);
+    try t.expectEqual(@as(usize, 2), Fake.count);
+    try t.expectEqual([3]u32{ 1, 8, 64 }, Fake.grids[5]);
+    try t.expectEqual([3]u32{ 24, 1, 1 }, Fake.grids[3]);
+    // Prefill >= 16 rows on sliding window launches fused FA2 (id 7) once with no merge launch.
+    Fake.count = 0;
+    const pre_sl: k.Rows = .{ .rows = 1024, .heads = 24, .kv_heads = 8, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = 48, .last_pos = 1023 };
+    try k.attend(&kern, s, pre_sl, sl, k.slotsFor(sl, 262144), 2048 * 24 * 16, 0, .{ .k = 0, .v = 0 }, 0, 0, 0, 0, 0, 0);
+    try t.expectEqual(@as(usize, 1), Fake.count);
+    try t.expectEqual([3]u32{ 48, 8, 1 }, Fake.grids[6]);
+}
