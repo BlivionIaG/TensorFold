@@ -118,10 +118,18 @@ pub fn captured(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Ch
 pub fn runPrepared(m: *Model, k: *const Kernels, s: cuda.Stream, f: *const Frame, head0: usize, heads: usize, record: bool) !void {
     const graphs = @import("loop_graphs.zig");
     var body = Body{ .m = m, .k = k, .f = f, .head0 = head0, .heads = heads, .record = record };
-    const key = graphs.keyOf(f.parts[0..f.streams], head0, heads, record, m.s.taps != 0, m.taps != 0);
+    const is_sm72 = k.attn.use_decode_sm72;
+    var key = graphs.keyOf(f.parts[0..f.streams], head0, heads, record, m.s.taps != 0, m.taps != 0);
+    if (is_sm72) {
+        if (f.streams == 1 and f.rows <= 8) {
+            if (key) |*kv| kv.sm72_regime = graphs.sm72Regime(f.groups[0].last_pos, attention.sliding_chunk);
+        } else {
+            key = null;
+        }
+    }
     const fp = cuda.graph_cache.fingerprintOf(&.{ m.caches.ptr, m.s.ids, m.s.partial_a, m.s.taps, m.taps, @intFromPtr(k), @intFromPtr(m.w) });
     const supported = k.tfq3 == null and k.tfq5 == null and !k.xavier_profile and !k.xavier_eager;
-    try m.graphs.run(m.gpa, m.d, s, if (supported) key else null, fp, .{ .ctx = &body, .run = Body.run });
+    try m.graphs.run(m.gpa, m.d, s, if (supported) key else null, fp, is_sm72, .{ .ctx = &body, .run = Body.run });
 }
 
 const Body = struct {

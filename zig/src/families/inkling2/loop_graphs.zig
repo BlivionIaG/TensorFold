@@ -11,10 +11,17 @@ pub const Key = struct {
     streams: u8,
     head0: u8,
     heads: u8,
+    sm72_regime: u8 = 0,
     record: bool,
     dspark: bool,
     dflash: bool,
 };
+
+/// Volta sm_72 decode attention regime bits (last_pos thresholds in kernels.zig).
+pub fn sm72Regime(last_pos: usize, sliding_chunk: u32) u8 {
+    return @as(u8, @intFromBool(last_pos >= 512 and last_pos < 8192)) |
+        (@as(u8, @intFromBool(last_pos < sliding_chunk)) << 1);
+}
 
 /// Decoding keeps at most sixteen rows per chain and 128 total; wider prompt shapes stay direct.
 pub fn keyOf(parts: anytype, head0: usize, heads: usize, record: bool, dspark: bool, dflash: bool) ?Key {
@@ -57,7 +64,7 @@ pub const Graphs = struct {
         g.* = .{};
     }
 
-    pub fn run(g: *Graphs, gpa: std.mem.Allocator, d: *const cuda.Driver, stream: cuda.Stream, key: ?Key, fingerprint: u64, body: gc.Body) !void {
+    pub fn run(g: *Graphs, gpa: std.mem.Allocator, d: *const cuda.Driver, stream: cuda.Stream, key: ?Key, fingerprint: u64, static_only: bool, body: gc.Body) !void {
         if (key == null or g.off) return body.run(body.ctx, stream);
         const s = g.state orelse setup: {
             const settings = (gc.Settings{ .max = max_graphs, .min_keep = 2 }).fromEnv();
@@ -70,7 +77,7 @@ pub const Graphs = struct {
                 return body.run(body.ctx, stream);
             };
             fresh.engine = .{ .d = d };
-            fresh.cache = gc.Cache(Key).init(gpa, fresh.engine.refreshing(), settings);
+            fresh.cache = gc.Cache(Key).init(gpa, if (static_only) fresh.engine.engine() else fresh.engine.refreshing(), settings);
             fresh.cache.name = "inkling2 decode";
             g.state = fresh;
             break :setup fresh;
@@ -98,4 +105,10 @@ test "Inkling decode graphs distinguish chain width, order, head range, record a
     var wide: [9]Part = @splat(.{ .slot = 0, .n = 16, .p0 = 0 });
     wide[8].n = 1;
     try std.testing.expect(keyOf(&wide, 0, 128, true, false, false) == null);
+}
+
+test "sm72Regime distinguishes 512, sliding_chunk, and 8192 thresholds" {
+    try std.testing.expect(sm72Regime(0, 1024) != sm72Regime(512, 1024));
+    try std.testing.expect(sm72Regime(512, 1024) != sm72Regime(1024, 1024));
+    try std.testing.expect(sm72Regime(1024, 1024) != sm72Regime(8192, 1024));
 }
