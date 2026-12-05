@@ -6,6 +6,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 - Metal and CUDA steering: opt-in GLP additive steering for Inkling 2 Mini on Metal at `ffn_out_pre_residual` (`--glp FILE`, `--glp-alpha`, including `--glp-alpha 0` loaded-zero bypass) and standalone DeepSeek-V4.1 paired GLPv3 reader and CUDA contract support (#5330).
 - Qwen4 Ultra, part 23 of 36: vulkan: Qwen4 hyper-connection, PLE and GDN shaders (#6358).
+- A refused handover's 409 now comes from a typed failure code instead of matching the failure message text, so unrelated failures with similar text no longer (#6239).
+
 - Build: the `-Ddist-mlx-tf-binary` help text and its missing-option message name the qualified Qwen4-enabled `mlx_tf` executable they need (#6392).
 
 - Release notes for 1.3.10 in docs/releases/1.3.10.md (#6384).
